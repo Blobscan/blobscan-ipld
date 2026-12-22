@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -484,6 +485,43 @@ func (c *Client) SaveNetworkRoot(ctx context.Context, network, rootCID string, l
 		return fmt.Errorf("db: save network root skipped count: %w", err)
 	}
 	return tx.Commit(ctx)
+}
+
+func networkRootPendingKey(network string) string { return "network_root_pending_" + network }
+
+// GetNetworkRootPending returns the NetworkRoots whose IPFS pins may still exist
+// and are not tracked by the current pointer: the ones a rebuild started to pin
+// and did not finish cleaning up. Empty when there is nothing to clean.
+func (c *Client) GetNetworkRootPending(ctx context.Context, network string) ([]string, error) {
+	var text *string
+	err := c.pool.QueryRow(ctx, `SELECT text_value FROM ipld_state WHERE key = $1`,
+		networkRootPendingKey(network)).Scan(&text)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (text == nil || *text == "")) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: get pending network roots: %w", err)
+	}
+	return strings.Split(*text, ","), nil
+}
+
+// SetNetworkRootPending replaces the list of NetworkRoots to clean up; an empty
+// list removes the row.
+func (c *Client) SetNetworkRootPending(ctx context.Context, network string, cids []string) error {
+	if len(cids) == 0 {
+		if _, err := c.pool.Exec(ctx, `DELETE FROM ipld_state WHERE key = $1`, networkRootPendingKey(network)); err != nil {
+			return fmt.Errorf("db: clear pending network roots: %w", err)
+		}
+		return nil
+	}
+	if _, err := c.pool.Exec(ctx, `
+		INSERT INTO ipld_state (key, value, text_value, updated_at) VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, text_value = EXCLUDED.text_value, updated_at = NOW()`,
+		networkRootPendingKey(network), int64(len(cids)), strings.Join(cids, ","),
+	); err != nil {
+		return fmt.Errorf("db: set pending network roots: %w", err)
+	}
+	return nil
 }
 
 // GetNetworkRoot returns the last recorded NetworkRoot, or (nil, nil) when none

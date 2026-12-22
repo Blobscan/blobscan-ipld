@@ -128,6 +128,16 @@ blobscan-ipld finalize-epoch -from 459030 -to 497775 -limit 10
 blobscan-ipld finalize-epoch -from 459030 -to 497775 -pause 200ms
 ```
 
+Every rebuild of the `NetworkRoot` also pins its structure on the IPFS node: the root
+block and its pages (about 21 blocks for mainnet), **directly**, named
+`blobscan-network-root-<network>`. A recursive pin would walk every epoch and blob below
+and would protect the blobs of networks meant to be garbage-collected. The pins of the
+previous version that the new one does not share (the root and the last page) are removed
+after the new ones and the new CID are in place, so the node keeps one version. The roots
+whose cleanup is unfinished are listed in `ipld_state` under `network_root_pending_<network>`
+and retried by the next rebuild. Before this, nothing pinned the `NetworkRoot`, so with
+garbage collection on it was collectable.
+
 It reads only the metadata rows of `ipld_blobs` (no blob data, nothing from the beacon
 or from IPFS), uploads the small `EpochNode` blocks and pins each root. It does not move
 the live cursor. Re-running it is safe: finalized epochs are not listed again.

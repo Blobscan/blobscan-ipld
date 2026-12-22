@@ -1368,11 +1368,20 @@ func (g *Generator) rebuildNetworkRoot(ctx context.Context) error {
 			latest = e.Epoch
 		}
 	}
-	// The CID is stored because nothing else records it: without it the only
-	// trace of a rebuild is this log line. A failure here must not fail the
-	// rebuild, the root is already in IPFS.
-	if err := g.db.SaveNetworkRoot(ctx, g.cfg.Network.Name, rootResult.CID.String(), latest, skipped); err != nil {
-		g.log.Warn("network root built but its CID was not saved", "cid", rootResult.CID, "err", err)
+	// Pin the structure of the new root and unpin the superseded one, and store the
+	// CID, because nothing else records it: without it the only trace of a rebuild
+	// is the log line below. Failures here must not fail the rebuild, the root is
+	// already in IPFS; the pins are retried by the next rebuild.
+	rootBlocks := rootBS.All()
+	rootSet := make([]cid.Cid, len(rootBlocks))
+	for i, b := range rootBlocks {
+		rootSet[i] = b.Cid()
+	}
+	if err := replaceNetworkRootPins(ctx, g.ipfs, g.db, g.cfg.Network.Name, rootResult.CID, rootSet,
+		func(ctx context.Context) error {
+			return g.db.SaveNetworkRoot(ctx, g.cfg.Network.Name, rootResult.CID.String(), latest, skipped)
+		}); err != nil {
+		g.log.Warn("network root built; its pins or its CID need attention", "cid", rootResult.CID, "err", err)
 	}
 	g.log.Info("network root rebuilt", "cid", rootResult.CID, "epochs", len(epochResults),
 		"epochs_without_root", skipped, "pages", rootResult.PageCount)
