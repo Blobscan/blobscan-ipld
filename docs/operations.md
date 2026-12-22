@@ -1318,7 +1318,11 @@ It asks the node about each epoch root with one keyed `pin/ls?arg=<cid>&type=rec
 millions of pins and is the work that has taken Kubo to the OOM killer. If the node cannot be
 asked the command **stops with exit 1 and prints no count**; an earlier version carried on
 with an empty set and reported `already_pinned=0` whatever was pinned (2026-12-22, on a node
-with ~29M pins). It skips already-pinned epochs, then pins the rest in parallel, retrying transient
+with ~29M pins). Epochs with no root yet (an empty `cid`, a placeholder row) are skipped and counted as
+`without_root`; `unparseable_cids` is only for a non-empty CID that does not parse. Measured
+on mainnet (2026-12-23, node at ~1000% CPU): ~33 roots/s at 4 workers, **~200/s at 16
+(189,405 roots in 14 min 51 s)**; the node is latency-bound, so raise `-check-workers`.
+It skips already-pinned epochs, then pins the rest in parallel, retrying transient
 failures. It only pins roots already present on the node — it does **not**
 re-upload missing data; use `backfill-ipfs` for that.
 
