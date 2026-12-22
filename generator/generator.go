@@ -44,6 +44,9 @@ type Generator struct {
 	genesisTime    time.Time // zero if not yet fetched or beacon unavailable
 	slotsPerEpoch  uint64
 	secondsPerSlot uint64
+
+	rebuildMu      sync.Mutex      // serializes NetworkRoot rebuilds (finalize, timer, run loop)
+	rebuildLimiter *rebuildLimiter // spaces out the rebuilds the push API asks for
 }
 
 // epochProgress carries batch-level progress state for ETA calculation.
@@ -141,6 +144,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*Generator,
 		log:            log,
 		slotsPerEpoch:  cfg.Network.SlotsPerEpoch,
 		secondsPerSlot: cfg.Network.SecondsPerSlot,
+		rebuildLimiter: newRebuildLimiter(cfg.Generator.NetworkRootMinInterval),
 	}
 
 	if beaconClient != nil {
@@ -1022,9 +1026,25 @@ func (g *Generator) ProcessBlobInput(ctx context.Context, req api.BlobPushReques
 
 // FinalizeEpochWithCID is identical to FinalizeEpoch but also returns the
 // EpochNode CID string. Used by the HTTP API's EpochFinalizer callback.
+//
+// Unlike the CLI it does not rebuild the NetworkRoot on every call: the push API
+// can finalize hundreds of epochs a day and each rebuild leaves the previous
+// last page behind in IPFS. Rebuilds are spaced by NETWORK_ROOT_MIN_INTERVAL
+// (default 10m); a pending one is lost if the process stops before it fires,
+// and the next finalize or `finalize-epoch` brings the root up to date.
 func (g *Generator) FinalizeEpochWithCID(ctx context.Context, epoch uint64) (string, error) {
-	epochCID, err := g.finalizeEpochInner(ctx, epoch)
+	epochCID, err := g.finalizeEpochNode(ctx, epoch)
 	if err != nil {
+		return "", err
+	}
+	g.rebuildLimiter.Request(func() {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		defer cancel()
+		if err := g.rebuildNetworkRoot(rctx); err != nil {
+			g.log.Warn("network root rebuild failed (non-fatal)", "epoch", epoch, "err", err)
+		}
+	})
+	if err := g.state.SetLastProcessedEpoch(ctx, epoch); err != nil {
 		return "", err
 	}
 	return epochCID.String(), nil
@@ -1135,6 +1155,28 @@ func (g *Generator) RepairEpochs(ctx context.Context, epochs []uint64, strict bo
 // finalizeEpochInner contains the shared implementation; returns the EpochNode CID.
 // Requires DB persistence to be enabled (blobs must have been saved via SaveBlobs).
 func (g *Generator) finalizeEpochInner(ctx context.Context, epoch uint64) (cid.Cid, error) {
+	epochCID, err := g.finalizeEpochNode(ctx, epoch)
+	if err != nil {
+		return cid.Cid{}, err
+	}
+
+	if err := g.rebuildNetworkRoot(ctx); err != nil {
+		g.log.Warn("network root rebuild failed (non-fatal)", "epoch", epoch, "err", err)
+	}
+
+	if err := g.state.SetLastProcessedEpoch(ctx, epoch); err != nil {
+		return cid.Cid{}, err
+	}
+	return epochCID, nil
+}
+
+// errNoBlobs is returned by finalizeEpochNode for an epoch with no blob rows.
+var errNoBlobs = errors.New("no blobs found")
+
+// finalizeEpochNode builds, uploads, pins and saves the EpochNode of one epoch
+// from the blobs in the DB. It touches neither the NetworkRoot nor the live
+// cursor, so callers choose when to rebuild the root.
+func (g *Generator) finalizeEpochNode(ctx context.Context, epoch uint64) (cid.Cid, error) {
 	if g.db == nil {
 		return cid.Cid{}, fmt.Errorf("finalize epoch %d: DB persistence is disabled (postgres_dsn not set); cannot reconstruct blobs", epoch)
 	}
@@ -1143,7 +1185,7 @@ func (g *Generator) finalizeEpochInner(ctx context.Context, epoch uint64) (cid.C
 		return cid.Cid{}, fmt.Errorf("load blobs epoch %d: %w", epoch, err)
 	}
 	if len(blobs) == 0 {
-		return cid.Cid{}, fmt.Errorf("no blobs found for epoch %d", epoch)
+		return cid.Cid{}, fmt.Errorf("epoch %d: %w", epoch, errNoBlobs)
 	}
 
 	epochInp, blobResults, err := g.reconstructFromDB(epoch, blobs)
@@ -1171,15 +1213,59 @@ func (g *Generator) finalizeEpochInner(ctx context.Context, epoch uint64) (cid.C
 	if err := g.db.SaveEpoch(ctx, g.cfg.Network.Name, epochResult, len(blobs), epochTime); err != nil {
 		return cid.Cid{}, fmt.Errorf("save epoch %d to db: %w", epoch, err)
 	}
-
-	if err := g.rebuildNetworkRoot(ctx); err != nil {
-		g.log.Warn("network root rebuild failed (non-fatal)", "epoch", epoch, "err", err)
-	}
-
-	if err := g.state.SetLastProcessedEpoch(ctx, epoch); err != nil {
-		return cid.Cid{}, err
-	}
 	return epochResult.CID, nil
+}
+
+// RangeResult counts what FinalizeRange did.
+type RangeResult struct {
+	Finalized int
+	Empty     int // epochs whose rows have no blobs, left as they were
+	Failed    int
+	Aborted   bool // the context ended before the list was done
+}
+
+// FinalizeRange builds the EpochNode of every epoch in the list, one at a time,
+// and rebuilds the NetworkRoot once at the end. Finalizing them one by one with
+// finalizeEpochInner would rebuild the root after each, which is quadratic in
+// the number of epochs and leaves one unreferenced page in IPFS per rebuild.
+//
+// It does not move the live cursor: the epochs are usually old. pause is slept
+// between epochs to leave the IPFS node room (it is memory-bound). A failure of
+// one epoch is reported through onDone and does not stop the rest.
+func (g *Generator) FinalizeRange(ctx context.Context, epochs []uint64, pause time.Duration, onDone func(epoch uint64, err error)) (RangeResult, error) {
+	var res RangeResult
+	for i, epoch := range epochs {
+		if ctx.Err() != nil {
+			res.Aborted = true
+			break
+		}
+		_, err := g.finalizeEpochNode(ctx, epoch)
+		switch {
+		case err == nil:
+			res.Finalized++
+		case errors.Is(err, errNoBlobs):
+			res.Empty++
+		default:
+			res.Failed++
+		}
+		onDone(epoch, err)
+		if pause > 0 && i < len(epochs)-1 {
+			select {
+			case <-time.After(pause):
+			case <-ctx.Done():
+			}
+		}
+	}
+	if res.Finalized == 0 {
+		return res, nil
+	}
+	// Even when interrupted: the epochs finalized so far belong in the root.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+	defer cancel()
+	if err := g.rebuildNetworkRoot(rctx); err != nil {
+		return res, fmt.Errorf("network root rebuild after %d epochs: %w", res.Finalized, err)
+	}
+	return res, nil
 }
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
@@ -1234,6 +1320,8 @@ func (g *Generator) uploadAndPin(ctx context.Context, bs *store.MemBlockstore, e
 // NetworkRoot node, then uploads it to IPFS. Called after every epoch.
 // Returns nil without doing anything when DB persistence is disabled.
 func (g *Generator) rebuildNetworkRoot(ctx context.Context) error {
+	g.rebuildMu.Lock()
+	defer g.rebuildMu.Unlock()
 	if g.db == nil {
 		g.log.Debug("skipping NetworkRoot rebuild: DB persistence disabled")
 		return nil

@@ -114,8 +114,23 @@ as they arrive but only builds the `EpochNode` when told to (see `finalize`
 in `POST /blob`, or run the CLI explicitly):
 
 ```bash
-blobscan-ipld -n 269568 finalize-epoch
+blobscan-ipld finalize-epoch -n 269568
 ```
+
+To finalize many epochs, give a range. It takes only the epochs of the range that
+have no `EpochNode` yet (an empty `cid` in `ipld_epochs`), one at a time, and rebuilds
+the `NetworkRoot` **once at the end** instead of after each epoch:
+
+```bash
+# See what it would do, then try a few, then the rest
+blobscan-ipld finalize-epoch -from 459030 -to 497775 -dry-run
+blobscan-ipld finalize-epoch -from 459030 -to 497775 -limit 10
+blobscan-ipld finalize-epoch -from 459030 -to 497775 -pause 200ms
+```
+
+It reads only the metadata rows of `ipld_blobs` (no blob data, nothing from the beacon
+or from IPFS), uploads the small `EpochNode` blocks and pins each root. It does not move
+the live cursor. Re-running it is safe: finalized epochs are not listed again.
 
 > **Note:** `finalize-epoch` requires DB persistence because it reloads blob
 > CIDs from the DB to reconstruct the `EpochNode`. With DB disabled, use
@@ -168,7 +183,7 @@ recorded externally.
 | Blobs older than beacon retention (~18 days) | **serve** (push API) |
 | Keep live chain in sync + accept pushed backfill | **serve -pull** (combined) |
 | One-shot processing of a specific epoch | **epoch -n N** |
-| Building an epoch from already-pushed blobs | **finalize-epoch -n N** |
+| Building an epoch from already-pushed blobs | **finalize-epoch -n N** (or `-from A -to B` for a range) |
 | IPFS-only, no DB | any mode — omit `postgres_dsn` |
 
 ---
@@ -377,7 +392,7 @@ for blob in blobs_${EPOCH}/*.json; do
          -d @"$blob"
 done
 
-blobscan-ipld -n $EPOCH finalize-epoch
+blobscan-ipld finalize-epoch -n $EPOCH
 ```
 
 ### 2. Explicit finalize on last blob

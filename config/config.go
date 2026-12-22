@@ -67,16 +67,18 @@ type StorageConfig struct {
 
 // GeneratorConfig controls the DAG generation behaviour.
 type GeneratorConfig struct {
-	HAMTThreshold        int           // blobs per epoch before switching to HAMT
-	PollInterval         time.Duration // how often to check for new finalized epochs
-	StartEpoch           uint64        // first epoch to process (0 = genesis)
-	startEpochSet        bool          // true when GENERATOR_START_EPOCH was explicitly provided
-	Workers              int           // parallel blob-processing goroutines
-	BeaconWorkers        int           // parallel slot fetches per epoch
-	BackfillEpochWorkers int           // parallel epoch builders in the backfill pipeline (default 4)
-	SkipExistingEpochs   bool          // resume from last processed epoch
-	APIListen            string        // address for the HTTP push API (e.g. ":8080"); empty = disabled
-	NetworkRootPageSize  int           // max epochs per NetworkRoot page (default 10000)
+	HAMTThreshold             int           // blobs per epoch before switching to HAMT
+	PollInterval              time.Duration // how often to check for new finalized epochs
+	StartEpoch                uint64        // first epoch to process (0 = genesis)
+	startEpochSet             bool          // true when GENERATOR_START_EPOCH was explicitly provided
+	Workers                   int           // parallel blob-processing goroutines
+	BeaconWorkers             int           // parallel slot fetches per epoch
+	BackfillEpochWorkers      int           // parallel epoch builders in the backfill pipeline (default 4)
+	SkipExistingEpochs        bool          // resume from last processed epoch
+	APIListen                 string        // address for the HTTP push API (e.g. ":8080"); empty = disabled
+	NetworkRootPageSize       int           // max epochs per NetworkRoot page (default 10000)
+	NetworkRootMinInterval    time.Duration // min time between NetworkRoot rebuilds triggered by the push API (default 10m; 0 = every finalize)
+	networkRootMinIntervalSet bool          // true when NETWORK_ROOT_MIN_INTERVAL was explicitly provided (so 0 is not replaced by the default)
 }
 
 // Load builds a Config entirely from environment variables and built-in defaults.
@@ -187,6 +189,12 @@ func (c *Config) applyEnv() {
 			c.Generator.NetworkRootPageSize = i
 		}
 	}
+	if v := os.Getenv("NETWORK_ROOT_MIN_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			c.Generator.NetworkRootMinInterval = d
+			c.Generator.networkRootMinIntervalSet = true
+		}
+	}
 	if v := os.Getenv("BLOBSCAN_API_URL"); v != "" {
 		c.Blobscan.APIURL = v
 	}
@@ -274,6 +282,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Generator.NetworkRootPageSize == 0 {
 		c.Generator.NetworkRootPageSize = 10000
+	}
+	if !c.Generator.networkRootMinIntervalSet {
+		c.Generator.NetworkRootMinInterval = 10 * time.Minute
 	}
 	if c.Storage.CARDir == "" {
 		c.Storage.CARDir = c.Storage.DataDir + "/car"

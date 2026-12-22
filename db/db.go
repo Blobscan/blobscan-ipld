@@ -419,6 +419,31 @@ func (c *Client) GetAllEpochs(ctx context.Context, network string) ([]EpochRecor
 	return out, rows.Err()
 }
 
+// GetEpochsWithoutRoot returns the epochs in [from, to] whose ipld_epochs row
+// has no EpochNode yet (empty cid), in order. It is a primary-key range scan.
+func (c *Client) GetEpochsWithoutRoot(ctx context.Context, network string, from, to uint64) ([]uint64, error) {
+	rows, err := c.pool.Query(ctx,
+		`SELECT epoch FROM ipld_epochs
+		 WHERE network = $1 AND cid = '' AND epoch BETWEEN $2 AND $3
+		 ORDER BY epoch`,
+		network, int64(from), int64(to),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db: epochs without root: %w", err)
+	}
+	defer rows.Close()
+
+	var out []uint64
+	for rows.Next() {
+		var e uint64
+		if err := rows.Scan(&e); err != nil {
+			return nil, fmt.Errorf("db: scan epoch: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // ─── NetworkRoot pointer ──────────────────────────────────────────────────────
 
 // NetworkRootState is the last NetworkRoot that was built and uploaded.

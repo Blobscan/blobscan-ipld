@@ -46,7 +46,7 @@ Subcommands:
   run              Pull epochs from the beacon node and process them continuously
   serve            Start the HTTP push API (no beacon node required)
   epoch            Process a single epoch one-shot (beacon-pull mode)
-  finalize-epoch   Build/update the EpochNode for an epoch whose blobs were pushed via API
+  finalize-epoch   Build/update the EpochNode of an epoch (-n) or of every epoch without one in a range (-from/-to)
   export-car       Export a CAR v2 file for a single epoch from the DB
   export-car-range Export a single CAR v2 file covering a range of epochs
   backfill-ipfs    Re-fetch blob data from beacon and upload historical epochs to IPFS
@@ -67,7 +67,8 @@ Examples:
   blobscan-ipld run
   blobscan-ipld serve
   blobscan-ipld -n 300000 epoch
-  blobscan-ipld -n 300000 finalize-epoch
+  blobscan-ipld finalize-epoch -n 300000
+  blobscan-ipld finalize-epoch -from 459030 -to 497775 -limit 10
   blobscan-ipld -n 300000 -out /tmp/300000.car export-car
   blobscan-ipld -from 300000 -to 300099 -out /tmp/range.car export-car-range
   blobscan-ipld backfill-ipfs
@@ -279,14 +280,32 @@ func cmdEpoch(ctx context.Context, cfg *config.Config, log *slog.Logger, args []
 
 // finalize-epoch: build/update the EpochNode for an epoch whose blobs were
 // pushed via the HTTP API, then rebuild the NetworkRoot.
+//
+// With -from/-to it finalizes, one at a time, every epoch of that range that has
+// no EpochNode yet, and rebuilds the NetworkRoot once at the end.
 func cmdFinalizeEpoch(ctx context.Context, cfg *config.Config, log *slog.Logger, args []string) {
 	fs := flag.NewFlagSet("finalize-epoch", flag.ExitOnError)
-	epochNum := fs.Uint64("n", 0, "epoch number to finalize (required)")
+	epochNum := fs.Uint64("n", 0, "epoch number to finalize (single epoch)")
+	from := fs.Uint64("from", 0, "first epoch of a range; finalizes the epochs of the range that have no EpochNode yet")
+	to := fs.Uint64("to", 0, "last epoch of the range (inclusive)")
+	limit := fs.Int("limit", 0, "range mode: finalize at most this many epochs (0 = all); use it for a first small run")
+	pause := fs.Duration("pause", 0, "range mode: wait this long between epochs, to spare the IPFS node (e.g. 200ms)")
+	dryRun := fs.Bool("dry-run", false, "range mode: print what would be finalized and stop")
 	_ = fs.Parse(args)
 
-	if *epochNum == 0 {
-		fmt.Fprintln(os.Stderr, "finalize-epoch: -n <epoch> is required")
+	rangeMode := *from != 0 || *to != 0
+	if rangeMode == (*epochNum != 0) {
+		fmt.Fprintln(os.Stderr, "finalize-epoch: give either -n <epoch> or -from <epoch> -to <epoch>")
 		os.Exit(1)
+	}
+	if rangeMode && (*from == 0 || *to < *from) {
+		fmt.Fprintln(os.Stderr, "finalize-epoch: -from and -to are both required, with -to >= -from")
+		os.Exit(1)
+	}
+
+	if rangeMode {
+		finalizeRange(ctx, cfg, log, *from, *to, *limit, *pause, *dryRun)
+		return
 	}
 
 	gen, err := generator.New(ctx, cfg, log)
@@ -301,6 +320,63 @@ func cmdFinalizeEpoch(ctx context.Context, cfg *config.Config, log *slog.Logger,
 		os.Exit(1)
 	}
 	log.Info("epoch finalized", "epoch", *epochNum)
+}
+
+func finalizeRange(ctx context.Context, cfg *config.Config, log *slog.Logger, from, to uint64, limit int, pause time.Duration, dryRun bool) {
+	if cfg.Storage.PostgresDSN == "" {
+		fmt.Fprintln(os.Stderr, "finalize-epoch: postgres_dsn is required")
+		os.Exit(1)
+	}
+	dbClient, err := db.New(ctx, cfg.Storage.PostgresDSN)
+	if err != nil {
+		log.Error("failed to connect to postgres", "err", err)
+		os.Exit(1)
+	}
+	epochs, err := dbClient.GetEpochsWithoutRoot(ctx, cfg.Network.Name, from, to)
+	dbClient.Close()
+	if err != nil {
+		log.Error("failed to list epochs without a root", "err", err)
+		os.Exit(1)
+	}
+	if len(epochs) == 0 {
+		log.Info("no epochs without an EpochNode in the range", "from", from, "to", to)
+		return
+	}
+	if limit > 0 && len(epochs) > limit {
+		epochs = epochs[:limit]
+	}
+	log.Info("epochs to finalize", "count", len(epochs), "first", epochs[0], "last", epochs[len(epochs)-1],
+		"pause", pause.String(), "dry_run", dryRun)
+	if dryRun {
+		return
+	}
+
+	gen, err := generator.New(ctx, cfg, log)
+	if err != nil {
+		log.Error("failed to create generator", "err", err)
+		os.Exit(1)
+	}
+	defer gen.Close()
+
+	done := 0
+	res, err := gen.FinalizeRange(ctx, epochs, pause, func(epoch uint64, err error) {
+		done++
+		switch {
+		case err != nil:
+			log.Error("epoch not finalized", "epoch", epoch, "err", err)
+		case done%100 == 0:
+			log.Info("progress", "done", done, "of", len(epochs), "epoch", epoch)
+		}
+	})
+	log.Info("finalize range complete", "finalized", res.Finalized, "empty", res.Empty,
+		"failed", res.Failed, "aborted", res.Aborted)
+	if err != nil {
+		log.Error("network root not rebuilt", "err", err)
+		os.Exit(1)
+	}
+	if res.Failed > 0 || res.Aborted {
+		os.Exit(1)
+	}
 }
 
 // export-car: fetch all blocks for an epoch from IPFS (via DB CIDs) and write

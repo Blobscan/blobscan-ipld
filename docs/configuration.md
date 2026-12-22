@@ -72,6 +72,7 @@ re-index those epochs from scratch (accepting that their `metaCID`s will change)
 | `GENERATOR_SKIP_EXISTING_EPOCHS` | no | `false` | If `true` and a state file exists, start from `last_processed_epoch + 1` instead of `GENERATOR_START_EPOCH` |
 | `GENERATOR_API_LISTEN` | no | `""` | Address for the HTTP push API (e.g. `:8080`). Empty = disabled |
 | `NETWORK_ROOT_PAGE_SIZE` | no | `10000` | Max epochs per NetworkRoot page. Must be ≥ 1000 |
+| `NETWORK_ROOT_MIN_INTERVAL` | no | `10m` | Minimum time between NetworkRoot rebuilds asked for by the push API (`finalize: true`). Each rebuild leaves the previous last page unreferenced in IPFS, so finalizing many epochs in a day would otherwise pile them up. Requests inside the interval collapse into one run at its end. Go duration (`30m`, `1h`); `0` rebuilds on every finalize. Does not apply to the CLI, which rebuilds immediately. A rebuild still pending when the process stops is lost; the next finalize brings the root up to date |
 
 ### Default `GENERATOR_START_EPOCH` by network
 
