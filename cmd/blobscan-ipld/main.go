@@ -378,7 +378,13 @@ func cmdRebuildNetworkRoot(ctx context.Context, cfg *config.Config, log *slog.Lo
 		}
 		fmt.Printf("a rebuild would build: %d epochs in %d pages (through epoch %d), leaving out %d epochs without an EpochNode\n",
 			plan.EpochsIn, plan.Pages, plan.LatestEpoch, plan.EpochsWithoutRoot)
-		fmt.Printf("and pin %d blocks directly (the root and its pages), named blobscan-network-root-%s\n", plan.Pages+1, cfg.Network.Name)
+		blocks := plan.Pages + 1 // the root and its pages
+		if cfg.IPFS.PinOnAdd {
+			// block/put pins every block it uploads recursively; the structure needs nothing more.
+			fmt.Printf("and upload %d blocks (the root and its pages); IPFS_PIN_ON_ADD is on, so each is pinned recursively by the upload\n", blocks)
+		} else {
+			fmt.Printf("and pin %d blocks directly (the root and its pages), named %s\n", blocks, generator.NetworkRootPinName(cfg.Network.Name))
+		}
 		return
 	}
 

@@ -25,6 +25,9 @@ type networkRootStore interface {
 	SetNetworkRootPending(ctx context.Context, network string, cids []string) error
 }
 
+// NetworkRootPinName is the name of the pins that hold the structure of a network's NetworkRoot.
+func NetworkRootPinName(network string) string { return networkRootPinName(network) }
+
 func networkRootPinName(network string) string { return "blobscan-network-root-" + network }
 
 func dedupe(in ...string) []string {
