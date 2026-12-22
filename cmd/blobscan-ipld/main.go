@@ -54,6 +54,7 @@ Subcommands:
   export-blob-refs Export blob CID references as CSV for import into blobscan DB
   summary          Show indexed-data statistics (use -help for detail flags)
   repair-epochs    Rebuild epoch nodes from DB cache for epochs saved with blob_count=0 by mistake
+  rebuild-network-root  Rebuild, pin and record the NetworkRoot now (-dry-run shows what it would build)
   health-check     Analyze DB integrity (blob_count/size/network/index invariants + offline CID recompute)
 
 Global flags (before subcommand):
@@ -82,6 +83,8 @@ Examples:
   blobscan-ipld summary
   blobscan-ipld summary -gaps -empty -top 10 -monthly -check-ipfs
   blobscan-ipld repair-epochs
+  blobscan-ipld rebuild-network-root -dry-run
+  blobscan-ipld rebuild-network-root
   blobscan-ipld repair-epochs -dry-run
   blobscan-ipld repair-epochs -no-verify
   blobscan-ipld health-check
@@ -171,6 +174,8 @@ func main() {
 		cmdExportBlobRefs(ctx, cfg, log, subArgs)
 	case "summary":
 		cmdSummary(ctx, cfg, subArgs)
+	case "rebuild-network-root":
+		cmdRebuildNetworkRoot(ctx, cfg, log, subArgs)
 	case "repair-epochs":
 		cmdRepairEpochs(ctx, cfg, log, subArgs)
 	case "health-check", "check":
@@ -320,6 +325,80 @@ func cmdFinalizeEpoch(ctx context.Context, cfg *config.Config, log *slog.Logger,
 		os.Exit(1)
 	}
 	log.Info("epoch finalized", "epoch", *epochNum)
+}
+
+// rebuild-network-root: rebuild, pin and record the NetworkRoot without finalizing
+// any epoch. It is how the first rebuild is done on purpose: the pointer, the pins
+// and the CID exist from then on, instead of waiting for the first finalize.
+func cmdRebuildNetworkRoot(ctx context.Context, cfg *config.Config, log *slog.Logger, args []string) {
+	fs := flag.NewFlagSet("rebuild-network-root", flag.ExitOnError)
+	dryRun := fs.Bool("dry-run", false, "print the current NetworkRoot and what a rebuild would build; write nothing")
+	_ = fs.Parse(args)
+
+	if cfg.Storage.PostgresDSN == "" {
+		fmt.Fprintln(os.Stderr, "rebuild-network-root: postgres_dsn is required")
+		os.Exit(1)
+	}
+	dbClient, err := db.New(ctx, cfg.Storage.PostgresDSN)
+	if err != nil {
+		log.Error("failed to connect to postgres", "err", err)
+		os.Exit(1)
+	}
+	defer dbClient.Close()
+
+	show := func(title string) {
+		cur, err := dbClient.GetNetworkRoot(ctx, cfg.Network.Name)
+		if err != nil {
+			log.Error("failed to read the NetworkRoot pointer", "err", err)
+			os.Exit(1)
+		}
+		pending, _ := dbClient.GetNetworkRootPending(ctx, cfg.Network.Name)
+		if cur == nil {
+			fmt.Printf("%s: none recorded\n", title)
+		} else {
+			fmt.Printf("%s: %s  (through epoch %d, %d epochs without root, recorded %s)\n", title, cur.CID,
+				cur.LatestEpoch, cur.EpochsWithoutRoot, cur.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z"))
+		}
+		if len(pending) > 0 {
+			fmt.Printf("  cleanup pending for %d previous root(s): %v\n", len(pending), pending)
+		}
+	}
+
+	if *dryRun {
+		show("current NetworkRoot")
+		records, err := dbClient.GetAllEpochs(ctx, cfg.Network.Name)
+		if err != nil {
+			log.Error("failed to list epochs", "err", err)
+			os.Exit(1)
+		}
+		plan, err := generator.PlanNetworkRoot(records, cfg.Generator.NetworkRootPageSize)
+		if err != nil {
+			log.Error("cannot plan the NetworkRoot", "err", err)
+			os.Exit(1)
+		}
+		fmt.Printf("a rebuild would build: %d epochs in %d pages (through epoch %d), leaving out %d epochs without an EpochNode\n",
+			plan.EpochsIn, plan.Pages, plan.LatestEpoch, plan.EpochsWithoutRoot)
+		fmt.Printf("and pin %d blocks directly (the root and its pages), named blobscan-network-root-%s\n", plan.Pages+1, cfg.Network.Name)
+		return
+	}
+
+	gen, err := generator.New(ctx, cfg, log)
+	if err != nil {
+		log.Error("failed to create generator", "err", err)
+		os.Exit(1)
+	}
+	defer gen.Close()
+	if err := gen.RebuildNetworkRoot(ctx); err != nil {
+		log.Error("network root rebuild failed", "err", err)
+		os.Exit(1)
+	}
+	show("NetworkRoot")
+	// The internal rebuild only warns when the pins or the pointer fail (the finalize
+	// paths must not fail on them). A pending list left behind is how that shows.
+	if pending, _ := dbClient.GetNetworkRootPending(ctx, cfg.Network.Name); len(pending) > 0 {
+		fmt.Fprintln(os.Stderr, "rebuild-network-root: the root was built but its pins are not settled (see the warning above); run it again")
+		os.Exit(2)
+	}
 }
 
 func finalizeRange(ctx context.Context, cfg *config.Config, log *slog.Logger, from, to uint64, limit int, pause time.Duration, dryRun bool) {

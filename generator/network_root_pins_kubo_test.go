@@ -3,6 +3,8 @@ package generator
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,13 +24,28 @@ import (
 
 // Needs a throwaway Kubo (its repo is garbage-collected): TEST_KUBO_API=http://127.0.0.1:5001.
 // It runs `repo gc` for real, so never point it at a node with data.
+//
+// It runs in both modes of IPFS_PIN_ON_ADD. With it (mainnet, gnosis, staging) block/put pins
+// every uploaded block recursively, so each version of the NetworkRoot arrives already pinned
+// and the superseded ones must be unpinned; without it (sepolia, hoodi) nothing is pinned and
+// the structure must be pinned directly.
 func TestNetworkRootPins_SurviveGarbageCollection(t *testing.T) {
+	for _, pinOnAdd := range []bool{false, true} {
+		name := "pin_on_add_false"
+		if pinOnAdd {
+			name = "pin_on_add_true"
+		}
+		t.Run(name, func(t *testing.T) { testNetworkRootPinsSurviveGC(t, pinOnAdd) })
+	}
+}
+
+func testNetworkRootPinsSurviveGC(t *testing.T, pinOnAdd bool) {
 	api := os.Getenv("TEST_KUBO_API")
 	if api == "" {
 		t.Skip("TEST_KUBO_API not set")
 	}
 	ctx := context.Background()
-	client, err := ipfs.NewClient(api, 30*time.Second, false, 2)
+	client, err := ipfs.NewClient(api, 30*time.Second, pinOnAdd, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,9 +66,10 @@ func TestNetworkRootPins_SurviveGarbageCollection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		gcBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("repo/gc: HTTP %d", resp.StatusCode)
+			t.Fatalf("repo/gc: HTTP %d: %s", resp.StatusCode, gcBody)
 		}
 	}
 
@@ -71,12 +89,32 @@ func TestNetworkRootPins_SurviveGarbageCollection(t *testing.T) {
 		t.Fatalf("refusing to run repo/gc on %s: its repo holds %d objects, this test needs a throwaway node", api, stat.NumObjects)
 	}
 
-	// epochs 1..2999 -> pages 0, 1, 2 (pageSize 1000). The epoch nodes themselves are
-	// never uploaded, as for a testnet whose epochs were collected: pages only link them.
+	// A client that never pins, whatever the mode under test: for the control block and for
+	// the epoch nodes, which hold their own pins in production and are not under test.
+	plain, err := ipfs.NewClient(api, 30*time.Second, false, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// epochs 1..2999 -> pages 0, 1, 2 (pageSize 1000). The epoch nodes are uploaded, as in
+	// production: with IPFS_PIN_ON_ADD the pages are pinned recursively and Kubo has to be
+	// able to walk down to them.
 	epochs := func(last uint64) []types.EpochResult {
 		var out []types.EpochResult
 		for _, e := range []uint64{1, 1500, 2500, last} {
-			c, _ := cid.V1Builder{Codec: cid.DagCBOR, MhType: mh.SHA2_256}.Sum([]byte{byte(e), byte(e >> 8)})
+			text := fmt.Sprintf("epoch %d of %s", e, t.Name())
+			data := append([]byte{0x78, byte(len(text))}, text...) // a CBOR text string
+			c, err := cid.V1Builder{Codec: cid.DagCBOR, MhType: mh.SHA2_256}.Sum(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			blk, err := blocks.NewBlockWithCid(data, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := plain.PutBlock(ctx, blk); err != nil {
+				t.Fatal(err)
+			}
 			out = append(out, types.EpochResult{Epoch: e, CID: c})
 		}
 		return out
@@ -108,10 +146,19 @@ func TestNetworkRootPins_SurviveGarbageCollection(t *testing.T) {
 		}
 	}
 
-	// A control: a block uploaded the same way and never pinned must be collected,
-	// or the test would pass on a node whose GC does nothing.
-	ctrl := blocks.NewBlock([]byte("unpinned control block"))
-	if err := client.PutBlock(ctx, ctrl); err != nil {
+	// A control: a raw block that nothing pins must be collected, or the test would pass
+	// on a node whose GC does nothing. It is uploaded by a client that never pins,
+	// whatever the mode under test.
+	ctrlData := []byte("unpinned control block " + t.Name())
+	ctrlCID, err := cid.V1Builder{Codec: cid.Raw, MhType: mh.SHA2_256}.Sum(ctrlData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := blocks.NewBlockWithCid(ctrlData, ctrlCID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plain.PutBlock(ctx, ctrl); err != nil {
 		t.Fatal(err)
 	}
 

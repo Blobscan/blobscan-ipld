@@ -144,3 +144,48 @@ func replaceNetworkRootPins(
 	}
 	return errors.Join(saveErr, cleanErr)
 }
+
+// NetworkRootPlan is what a rebuild would put in the NetworkRoot.
+type NetworkRootPlan struct {
+	EpochsIn          int    // epochs with an EpochNode: they go in the root
+	EpochsWithoutRoot int    // placeholder rows, left out until they are finalized
+	Pages             int    // pages of the root (pageSize epochs each, aligned)
+	LatestEpoch       uint64 // highest epoch in the root
+}
+
+// PlanNetworkRoot describes the NetworkRoot the rows would produce, without
+// building or uploading anything. pageSize below 1000 is raised to 1000, as
+// BuildNetworkRoot does.
+func PlanNetworkRoot(records []db.EpochRecord, pageSize int) (NetworkRootPlan, error) {
+	if pageSize < 1000 {
+		pageSize = 1000
+	}
+	results, skipped, err := epochResultsFromRecords(records)
+	if err != nil {
+		return NetworkRootPlan{}, err
+	}
+	plan := NetworkRootPlan{EpochsIn: len(results), EpochsWithoutRoot: skipped}
+	pages := map[uint64]bool{}
+	for _, r := range results {
+		pages[r.Epoch/uint64(pageSize)] = true
+		if r.Epoch > plan.LatestEpoch {
+			plan.LatestEpoch = r.Epoch
+		}
+	}
+	plan.Pages = len(pages)
+	return plan, nil
+}
+
+// RebuildNetworkRoot rebuilds, uploads, pins and records the NetworkRoot now.
+// Unlike the internal rebuild, which silently does nothing without a database or
+// an IPFS node (the run loop is meant to work without them), a command that was
+// asked to rebuild must say it could not.
+func (g *Generator) RebuildNetworkRoot(ctx context.Context) error {
+	if g.db == nil {
+		return errors.New("postgres_dsn is required to rebuild the NetworkRoot")
+	}
+	if g.ipfs == nil {
+		return errors.New("an IPFS node is required to rebuild the NetworkRoot (IPFS_SKIP_UPLOAD is set or IPFS_API_ADDR is empty)")
+	}
+	return g.rebuildNetworkRoot(ctx)
+}

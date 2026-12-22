@@ -30,6 +30,13 @@ type fakeKubo struct {
 	paths  []string
 	status int
 	body   string
+	// seq, when set, answers the requests in order instead of status/body.
+	seq []fakeAnswer
+}
+
+type fakeAnswer struct {
+	status int
+	body   string
 }
 
 func (f *fakeKubo) serve() (*Client, func()) {
@@ -39,6 +46,13 @@ func (f *fakeKubo) serve() (*Client, func()) {
 		}
 		f.paths = append(f.paths, r.URL.Path)
 		f.calls = append(f.calls, r.URL.Query())
+		if len(f.seq) > 0 {
+			a := f.seq[0]
+			f.seq = f.seq[1:]
+			w.WriteHeader(a.status)
+			_, _ = w.Write([]byte(a.body))
+			return
+		}
 		if f.status != 0 {
 			w.WriteHeader(f.status)
 		}
@@ -89,11 +103,11 @@ func TestUnpin_NotPinnedIsFine_OtherErrorsAreNot(t *testing.T) {
 	}
 	stop()
 
-	f = &fakeKubo{t: t, status: 500, body: `{"Message":"is pinned recursively"}`}
+	f = &fakeKubo{t: t, status: 500, body: `{"Message":"disk on fire"}`}
 	c, stop = f.serve()
 	defer stop()
 	if err := c.Unpin(context.Background(), id); err == nil {
-		t.Error("a block pinned recursively must be reported, not silently ignored")
+		t.Error("an error that is not 'not pinned' must be reported, not silently ignored")
 	}
 }
 
@@ -144,5 +158,41 @@ func TestNetworkRootStructure_MissingBlock(t *testing.T) {
 	_, err := c.NetworkRootStructure(context.Background(), mkCID(t, "gone"))
 	if err == nil || !errors.Is(err, ErrBlockNotLocal) {
 		t.Errorf("a block that is not local must be ErrBlockNotLocal, got %v", err)
+	}
+}
+
+// Real Kubo 0.43 answers, captured against a node whose block was put with pin=true.
+const (
+	msgAlreadyRecursive = `{"Message":"pin: bafy already pinned recursively","Code":0,"Type":"error"}`
+	msgIsRecursive      = `{"Message":"bafy is pinned recursively","Code":0,"Type":"error"}`
+)
+
+func TestPinDirect_AlreadyPinnedRecursivelyIsProtected(t *testing.T) {
+	f := &fakeKubo{t: t, status: 500, body: msgAlreadyRecursive}
+	c, stop := f.serve()
+	defer stop()
+	if err := c.PinDirect(context.Background(), mkCID(t, "page"), "n"); err != nil {
+		t.Errorf("a block already pinned recursively is protected, got %v", err)
+	}
+}
+
+func TestUnpin_RemovesARecursivePinOfTheBlockItself(t *testing.T) {
+	f := &fakeKubo{t: t, seq: []fakeAnswer{{500, msgIsRecursive}, {200, `{"Pins":["bafy"]}`}}}
+	c, stop := f.serve()
+	defer stop()
+	if err := c.Unpin(context.Background(), mkCID(t, "page")); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.calls) != 2 || f.calls[0].Get("recursive") != "false" || f.calls[1].Get("recursive") != "true" {
+		t.Errorf("want a direct pin/rm and then, because it is pinned recursively, a recursive one: %v", f.calls)
+	}
+}
+
+func TestUnpin_RecursiveRemovalFailingIsReported(t *testing.T) {
+	f := &fakeKubo{t: t, seq: []fakeAnswer{{500, msgIsRecursive}, {500, `{"Message":"disk on fire"}`}}}
+	c, stop := f.serve()
+	defer stop()
+	if err := c.Unpin(context.Background(), mkCID(t, "page")); err == nil {
+		t.Fatal("a failed recursive pin/rm must be reported")
 	}
 }

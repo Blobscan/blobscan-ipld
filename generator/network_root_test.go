@@ -59,3 +59,42 @@ func TestEpochResultsFromRecords_CorruptCIDStillFails(t *testing.T) {
 		t.Errorf("error should name the epoch: %v", err)
 	}
 }
+
+func TestPlanNetworkRoot(t *testing.T) {
+	records := []db.EpochRecord{
+		{Epoch: 1, CID: testCIDa},
+		{Epoch: 999, CID: testCIDb},
+		{Epoch: 1000, CID: testCIDa}, // second page at pageSize 1000
+		{Epoch: 2500, CID: testCIDb}, // third page
+		{Epoch: 2600, CID: ""},       // placeholder: not in the root, not a page of its own
+		{Epoch: 99999, CID: ""},
+	}
+	plan, err := PlanNetworkRoot(records, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.EpochsIn != 4 || plan.EpochsWithoutRoot != 2 || plan.Pages != 3 || plan.LatestEpoch != 2500 {
+		t.Errorf("plan = %+v, want 4 in, 2 without root, 3 pages, latest 2500", plan)
+	}
+}
+
+func TestPlanNetworkRoot_PageSizeBelowTheMinimumIsRaised(t *testing.T) {
+	// Epochs 1 and 999 share a page at the minimum page size of 1000, as BuildNetworkRoot treats 10 or 0.
+	plan, err := PlanNetworkRoot([]db.EpochRecord{{Epoch: 1, CID: testCIDa}, {Epoch: 999, CID: testCIDb}}, 10)
+	if err != nil || plan.Pages != 1 {
+		t.Fatalf("plan = %+v, err %v; want 1 page", plan, err)
+	}
+}
+
+func TestPlanNetworkRoot_NothingYet(t *testing.T) {
+	plan, err := PlanNetworkRoot([]db.EpochRecord{{Epoch: 5, CID: ""}}, 10000)
+	if err != nil || plan.EpochsIn != 0 || plan.Pages != 0 || plan.EpochsWithoutRoot != 1 {
+		t.Fatalf("plan = %+v, err %v; want an empty root and 1 epoch left out", plan, err)
+	}
+}
+
+func TestPlanNetworkRoot_CorruptCIDFails(t *testing.T) {
+	if _, err := PlanNetworkRoot([]db.EpochRecord{{Epoch: 7, CID: "nope"}}, 10000); err == nil {
+		t.Fatal("a CID that does not parse must fail the plan, like the rebuild it predicts")
+	}
+}

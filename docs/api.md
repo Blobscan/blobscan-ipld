@@ -128,15 +128,26 @@ blobscan-ipld finalize-epoch -from 459030 -to 497775 -limit 10
 blobscan-ipld finalize-epoch -from 459030 -to 497775 -pause 200ms
 ```
 
-Every rebuild of the `NetworkRoot` also pins its structure on the IPFS node: the root
-block and its pages (about 21 blocks for mainnet), **directly**, named
-`blobscan-network-root-<network>`. A recursive pin would walk every epoch and blob below
-and would protect the blobs of networks meant to be garbage-collected. The pins of the
-previous version that the new one does not share (the root and the last page) are removed
-after the new ones and the new CID are in place, so the node keeps one version. The roots
-whose cleanup is unfinished are listed in `ipld_state` under `network_root_pending_<network>`
-and retried by the next rebuild. Before this, nothing pinned the `NetworkRoot`, so with
-garbage collection on it was collectable.
+Every rebuild of the `NetworkRoot` also settles its pins on the IPFS node. The root block
+and its pages (about 21 blocks for mainnet) must be pinned and the versions it replaces must
+not, so the node keeps one version:
+
+- With `IPFS_PIN_ON_ADD=false` nothing pins what `block/put` uploads, so the root and its
+  pages are pinned **directly**, named `blobscan-network-root-<network>`. Without it, garbage
+  collection could delete them. A recursive pin is not an option: it would walk every epoch
+  and blob below and protect the blobs of networks meant to be collected.
+- With `IPFS_PIN_ON_ADD=true` every uploaded block is already pinned recursively, so the new
+  version is protected by the upload. What was missing was the other half: each rebuild left
+  its last page and its root pinned for ever.
+
+The pins of the previous version that the new one does not share (the root and the last
+page) are removed after the new ones and the new CID are in place, a direct or a recursive
+pin alike. Roots whose cleanup is unfinished are listed in `ipld_state` under
+`network_root_pending_<network>` and retried by the next rebuild.
+
+`blobscan-ipld rebuild-network-root` does that rebuild on demand, without finalizing any
+epoch; `-dry-run` prints the recorded NetworkRoot and what a rebuild would build, and writes
+nothing. It exits 2 when the root was built but its pins are not settled.
 
 It reads only the metadata rows of `ipld_blobs` (no blob data, nothing from the beacon
 or from IPFS), uploads the small `EpochNode` blocks and pins each root. It does not move

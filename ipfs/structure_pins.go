@@ -29,10 +29,15 @@ func (c *Client) post(ctx context.Context, path string, params url.Values) (int,
 	return resp.StatusCode, body, nil
 }
 
-// PinDirect pins one block without following its links. Unlike Pin it never walks
-// a DAG, so it is for the few blocks that must survive garbage collection while
-// what they point at must not be protected by them (the NetworkRoot structure
-// links every epoch). name labels the pin in `ipfs pin ls --names`.
+// PinDirect makes sure one block is pinned, without following its links. Unlike
+// Pin it never walks a DAG, so it is for the few blocks that must survive garbage
+// collection while what they point at must not be protected by them (the
+// NetworkRoot structure links every epoch). name labels the pin in
+// `ipfs pin ls --names`.
+//
+// A block that is already pinned recursively is already protected: with
+// IPFS_PIN_ON_ADD every block block/put uploads is pinned that way, and Kubo
+// refuses to add a direct pin next to it. That is success, not an error.
 func (c *Client) PinDirect(ctx context.Context, id cid.Cid, name string) error {
 	params := url.Values{"arg": {id.String()}, "recursive": {"false"}}
 	if name != "" {
@@ -42,24 +47,35 @@ func (c *Client) PinDirect(ctx context.Context, id cid.Cid, name string) error {
 	if err != nil {
 		return err
 	}
-	if status != http.StatusOK {
-		return fmt.Errorf("ipfs: pin/add (direct) %s: HTTP %d: %s", id, status, strings.TrimSpace(string(body)))
+	if status == http.StatusOK || strings.Contains(string(body), "already pinned recursively") {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("ipfs: pin/add (direct) %s: HTTP %d: %s", id, status, strings.TrimSpace(string(body)))
 }
 
-// Unpin removes a direct pin. A block that is not pinned is not an error, so the
-// call can be repeated. A block pinned recursively is left alone and reported.
+// Unpin removes whatever pin the block itself has, direct or recursive, and
+// nothing else: it never touches what the block links to, which keeps the pins it
+// has of its own. A recursive pin is what a block uploaded with IPFS_PIN_ON_ADD
+// gets. A block that is not pinned is not an error, so the call can be repeated.
+//
+// Use it only on blocks whose children are protected by their own pins (the
+// NetworkRoot structure: epochs are pinned at their own root).
 func (c *Client) Unpin(ctx context.Context, id cid.Cid) error {
 	status, body, err := c.post(ctx, "pin/rm", url.Values{"arg": {id.String()}, "recursive": {"false"}})
 	if err != nil {
 		return err
 	}
-	if status == http.StatusOK {
+	if status == http.StatusOK || strings.Contains(string(body), "not pinned") {
 		return nil
 	}
-	if strings.Contains(string(body), "not pinned") {
-		return nil
+	if strings.Contains(string(body), "is pinned recursively") {
+		status, body, err = c.post(ctx, "pin/rm", url.Values{"arg": {id.String()}, "recursive": {"true"}})
+		if err != nil {
+			return err
+		}
+		if status == http.StatusOK || strings.Contains(string(body), "not pinned") {
+			return nil
+		}
 	}
 	return fmt.Errorf("ipfs: pin/rm %s: HTTP %d: %s", id, status, strings.TrimSpace(string(body)))
 }
