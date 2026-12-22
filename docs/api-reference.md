@@ -212,11 +212,17 @@ error.
 ### `func (c *Client) Pin(ctx, c cid.Cid) error`
 Recursively pins a CID via `POST /api/v0/pin/add?recursive=true`.
 
-### `func (c *Client) ListRecursivePins(ctx) (map[string]struct{}, error)`
-Returns the set of recursively-pinned CIDs via a single
-`POST /api/v0/pin/ls?type=recursive`, keyed by canonical `cid.Cid` string. Lets
-callers check many CIDs against one response instead of one `block/stat` each;
-used by `summary -check-ipfs`.
+### `func (c *Client) IsPinnedRecursively(ctx, c cid.Cid) (bool, error)`
+One keyed `POST /api/v0/pin/ls?arg=<cid>&type=recursive`: does this CID carry a recursive pin of
+its own. `false` only when Kubo answers "not pinned"; any other failure is an error, so "could not
+ask" is never read as "not pinned".
+
+### `func (c *Client) PinnedRecursively(ctx, ids []cid.Cid, workers int, progress func(done, total int)) (map[string]struct{}, error)`
+Checks `ids` with a bounded pool of `IsPinnedRecursively` calls and returns the canonical string of
+every pinned one. The first error stops the scan and is returned with no partial set. Used by
+`pin-existing` and `summary -check-ipfs`. It replaces the old `ListRecursivePins` (one `pin/ls`
+for the whole pin set), which times out on a node with millions of pins and is the work that has
+taken Kubo to the OOM killer.
 
 ### `func (c *Client) DagStat(ctx, root cid.Cid) (uint64, error)`
 Returns the cumulative DAG size in bytes via `POST /api/v0/dag/stat`.

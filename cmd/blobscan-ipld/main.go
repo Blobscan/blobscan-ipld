@@ -754,6 +754,7 @@ func cmdPinExisting(ctx context.Context, cfg *config.Config, log *slog.Logger, a
 	timeoutFlag := fs.Duration("pin-timeout", 2*time.Minute, "per-pin timeout; a recursive pin/add exceeding this is retried")
 	retriesFlag := fs.Int("retries", 2, "retry attempts per epoch on transient pin failure")
 	limitFlag := fs.Int("limit", 0, "only attempt the first N not-yet-pinned epochs (0 = all); useful for testing")
+	checkWorkersFlag := fs.Int("check-workers", 8, "parallel pin/ls lookups that tell which epochs are pinned (cheap, keyed by CID)")
 	_ = fs.Parse(args)
 
 	workers := *workersFlag
@@ -798,34 +799,50 @@ func cmdPinExisting(ctx context.Context, cfg *config.Config, log *slog.Logger, a
 		os.Exit(1)
 	}
 
-	// Fetch the current pin set once so already-pinned epochs are skipped
-	// cheaply rather than issuing a redundant pin/add for each.
-	pins, err := ipfsClient.ListRecursivePins(ctx)
-	if err != nil {
-		log.Warn("could not list existing pins; will attempt to pin every epoch", "err", err)
-		pins = map[string]struct{}{}
-	}
-
-	// Collect the epochs that still need pinning.
+	// Which epoch roots are pinned already? One keyed pin/ls per root, never the whole
+	// pin set: listing it on a node with millions of pins outlives any timeout (and
+	// is the work that has taken Kubo to the OOM killer). If the node cannot be asked,
+	// stop: carrying on with "nothing is pinned" would print already_pinned=0 whatever
+	// the truth, and without -dry-run would try a recursive pin/add on every epoch.
 	type pinJob struct {
 		epoch uint64
 		cid   cid.Cid
 	}
-	var todo []pinJob
-	badCIDs := 0
+	var (
+		candidates []pinJob
+		ids        []cid.Cid
+		badCIDs    int
+	)
 	for _, rec := range records {
 		c, err := cid.Decode(rec.CID)
 		if err != nil {
 			badCIDs++
 			continue
 		}
-		if _, ok := pins[c.String()]; ok {
-			continue
+		candidates = append(candidates, pinJob{epoch: rec.Epoch, cid: c})
+		ids = append(ids, c)
+	}
+	log.Info("checking which epoch roots are pinned", "epochs", len(ids), "method", "pin/ls?arg=<cid>&type=recursive, one per root", "workers", *checkWorkersFlag)
+	pins, err := ipfsClient.PinnedRecursively(ctx, ids, *checkWorkersFlag, func(done, total int) {
+		if done%5000 == 0 || done == total {
+			fmt.Fprintf(os.Stderr, "\r  checking pins: %d/%d   ", done, total)
 		}
-		todo = append(todo, pinJob{epoch: rec.Epoch, cid: c})
+	})
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		log.Error("could not tell which epochs are pinned; nothing was pinned and no count is reliable", "err", err)
+		os.Exit(1)
 	}
 
-	alreadyPinned := len(records) - len(todo) - badCIDs
+	// Collect the epochs that still need pinning.
+	var todo []pinJob
+	for _, pj := range candidates {
+		if _, ok := pins[pj.cid.String()]; !ok {
+			todo = append(todo, pj)
+		}
+	}
+
+	alreadyPinned := len(candidates) - len(todo)
 	log.Info("pin-existing scan complete",
 		"epochs", len(records),
 		"already_pinned", alreadyPinned,
@@ -2037,27 +2054,42 @@ func collapseRanges(epochs []uint64) [][2]uint64 {
 	return out
 }
 
-// Fast path: fetch the node's recursive pin set in a single pin/ls request and
-// resolve every epoch with an in-memory lookup — O(1) HTTP regardless of epoch
-// count. This works because epoch roots are pinned on upload (see
-// IPFSConfig.PinOnAdd, on by default). If pin/ls is unavailable or pinning is
-// disabled, fall back to one block/stat per epoch across a worker pool.
+// Fast path: one keyed pin/ls per epoch root across a worker pool. Epoch roots are
+// pinned on upload (see IPFSConfig.PinOnAdd, on by default), so "pinned" is the
+// answer. The whole pin set is never listed: on a node with millions of pins that
+// call times out and costs the node its memory. If the lookups fail, or pinning is
+// disabled, fall back to one block/stat per epoch.
 func checkEpochsInIPFS(ctx context.Context, ipfsClient *ipfs.Client, dbClient *db.Client, network string, progress io.Writer, workers int) (int64, []uint64) {
 	records, err := dbClient.GetAllEpochs(ctx, network)
 	if err != nil || len(records) == 0 {
 		return 0, nil
 	}
 
-	if pins, err := ipfsClient.ListRecursivePins(ctx); err == nil {
+	var ids []cid.Cid
+	for _, rec := range records {
+		if c, err := cid.Decode(rec.CID); err == nil {
+			ids = append(ids, c)
+		}
+	}
+	pins, err := ipfsClient.PinnedRecursively(ctx, ids, workers, func(done, total int) {
+		if progress != nil && (done%5000 == 0 || done == total) {
+			fmt.Fprintf(progress, "\r  checking IPFS: %d/%d epochs (pins)   ", done, total)
+		}
+	})
+	if err == nil {
+		if progress != nil {
+			fmt.Fprintln(progress)
+		}
 		return checkEpochsAgainstPins(records, pins, progress)
-	} else if progress != nil {
-		fmt.Fprintf(progress, "  pin/ls unavailable (%v); falling back to per-epoch block/stat\n", err)
+	}
+	if progress != nil {
+		fmt.Fprintf(progress, "\n  pin/ls lookups failed (%v); falling back to per-epoch block/stat\n", err)
 	}
 	return checkEpochsByBlockStat(ctx, ipfsClient, records, progress, workers)
 }
 
-// checkEpochsAgainstPins resolves each epoch by membership in an already-fetched
-// recursive pin set, comparing canonical CID strings.
+// checkEpochsAgainstPins resolves each epoch by membership in the set of pinned
+// roots, comparing canonical CID strings.
 func checkEpochsAgainstPins(records []db.EpochRecord, pins map[string]struct{}, progress io.Writer) (int64, []uint64) {
 	var present int64
 	var missing []uint64
@@ -2071,9 +2103,6 @@ func checkEpochsAgainstPins(records []db.EpochRecord, pins map[string]struct{}, 
 		} else {
 			missing = append(missing, rec.Epoch)
 		}
-	}
-	if progress != nil {
-		fmt.Fprintf(progress, "  checking IPFS: %d/%d epochs (pin set)\n", len(records), len(records))
 	}
 	sortUint64(missing)
 	return present, missing
