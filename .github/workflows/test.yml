@@ -1,0 +1,71 @@
+name: Tests
+
+on:
+  push:
+    branches: ["master"]
+  pull_request:
+    branches: ["master"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    # Throwaway services for the tests that need a real one:
+    #  - Postgres: TEST_POSTGRES_DSN (the db tests drop and recreate the ipld_* tables).
+    #  - Kubo: TEST_KUBO_API. The garbage-collection test runs `repo/gc` on it, which
+    #    deletes every unpinned block of the node, so it must stay a node that exists
+    #    only for this job (the test also refuses a node with more than 1000 objects).
+    #    The Kubo version is the one the IPFS server runs; bump them together.
+    #    IPFS_PROFILE=test keeps it off the public network.
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      kubo:
+        image: ipfs/kubo:v0.42.0
+        env:
+          IPFS_PROFILE: test
+        ports:
+          - 5001:5001
+        options: >-
+          --health-cmd "wget -qO- --post-data= http://127.0.0.1:5001/api/v0/version"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+
+    env:
+      TEST_POSTGRES_DSN: postgres://postgres@127.0.0.1:5432/ci?sslmode=disable
+      TEST_KUBO_API: http://127.0.0.1:5001
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      # A test that skips itself when its service is missing would turn a broken
+      # wiring above into a green job that checks nothing: fail on any skip.
+      - name: Test
+        run: |
+          go test ./... -count=1 -v 2>&1 | tee test.log
+          if grep -E -- '--- SKIP' test.log; then
+            echo "::error::a test was skipped: a service of this job is not wired up"
+            exit 1
+          fi
