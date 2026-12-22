@@ -1248,17 +1248,16 @@ func (g *Generator) rebuildNetworkRoot(ctx context.Context) error {
 		return fmt.Errorf("load epochs for network root: %w", err)
 	}
 
-	epochResults := make([]types.EpochResult, len(records))
-	for i, r := range records {
-		c, err := cid.Decode(r.CID)
-		if err != nil {
-			return fmt.Errorf("decode epoch cid %q: %w", r.CID, err)
-		}
-		epochResults[i] = types.EpochResult{
-			Epoch:                r.Epoch,
-			CID:                  c,
-			ApproximateSizeBytes: r.SizeBytes,
-		}
+	epochResults, skipped, err := epochResultsFromRecords(records)
+	if err != nil {
+		return err
+	}
+	if skipped > 0 {
+		// Push mode creates a placeholder row (empty cid) with the first blob of
+		// an epoch and fills it in at finalize. Until then the epoch has no
+		// EpochNode, so it cannot be part of the NetworkRoot.
+		g.log.Warn("network root built without epochs that have no EpochNode yet",
+			"epochs_without_root", skipped, "epochs_in_root", len(epochResults))
 	}
 
 	rootBS := store.NewMemBlockstore()
@@ -1631,4 +1630,28 @@ func buildReferences(blobs []types.BlobInput, results []types.BlobResult) []blob
 		}
 	}
 	return refs
+}
+
+// epochResultsFromRecords turns the ipld_epochs rows into the inputs of the
+// NetworkRoot. Rows with an empty cid are placeholders of epochs that were
+// never finalized: they are skipped and counted, not an error. A non-empty cid
+// that does not parse is still an error, because it means a corrupt row.
+func epochResultsFromRecords(records []db.EpochRecord) (results []types.EpochResult, skipped int, err error) {
+	results = make([]types.EpochResult, 0, len(records))
+	for _, r := range records {
+		if r.CID == "" {
+			skipped++
+			continue
+		}
+		c, err := cid.Decode(r.CID)
+		if err != nil {
+			return nil, 0, fmt.Errorf("decode epoch cid %q (epoch %d): %w", r.CID, r.Epoch, err)
+		}
+		results = append(results, types.EpochResult{
+			Epoch:                r.Epoch,
+			CID:                  c,
+			ApproximateSizeBytes: r.SizeBytes,
+		})
+	}
+	return results, skipped, nil
 }
