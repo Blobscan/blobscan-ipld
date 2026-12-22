@@ -1314,6 +1314,14 @@ blobscan-ipld pin-existing            # pin all not-yet-pinned epoch roots
 blobscan-ipld pin-existing -dry-run   # report counts without pinning
 ```
 
+> **Does not work on a node with millions of pins** (observed on a node with ~29M, 2026-12-22).
+> The single `pin/ls?type=recursive` call times out (`IPFS_TIMEOUT`), the command logs
+> `could not list existing pins; will attempt to pin every epoch` and continues with an
+> **empty** set: the summary then reads `already_pinned=0` and `to_pin` equal to every epoch,
+> whatever is really pinned, and without `-dry-run` it tries a recursive `pin/add` on each one.
+> Read that warning before trusting any number it prints. To check whether epochs are
+> pinned on such a node use a keyed lookup per root, `pin/ls?arg=<cid>&type=recursive`.
+
 It fetches the current pin set once (`pin/ls?type=recursive`), skips
 already-pinned epochs, then pins the rest in parallel, retrying transient
 failures. It only pins roots already present on the node — it does **not**
