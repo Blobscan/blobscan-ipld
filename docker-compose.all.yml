@@ -18,7 +18,7 @@ services:
 
   ipfs:
     profiles: [kubo]
-    image: ipfs/kubo:latest
+    image: ipfs/kubo:v0.43.2
     restart: always
     environment:
       IPFS_PROFILE: "server,pebbleds"

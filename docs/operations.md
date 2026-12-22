@@ -323,7 +323,7 @@ logging by adding environment variables to the `ipfs` service in `docker-compose
 
 ```yaml
 ipfs:
-  image: ipfs/kubo:latest
+  image: ipfs/kubo:v0.43.2
   environment:
     IPFS_PROFILE: "server,pebbleds"
     GOLOG_LOG_LEVEL: "info"  # or "debug" for verbose output
@@ -367,8 +367,8 @@ no custom build is required. Download a release from
 <https://github.com/ipfs/kubo/releases>:
 
 ```bash
-wget https://github.com/ipfs/kubo/releases/download/v0.32.1/kubo_v0.32.1_linux-amd64.tar.gz
-tar -xzf kubo_v0.32.1_linux-amd64.tar.gz
+wget https://github.com/ipfs/kubo/releases/download/v0.43.2/kubo_v0.43.2_linux-amd64.tar.gz
+tar -xzf kubo_v0.43.2_linux-amd64.tar.gz
 sudo bash kubo/install.sh
 ipfs version
 ```

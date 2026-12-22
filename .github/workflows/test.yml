@@ -17,7 +17,8 @@ jobs:
     #  - Kubo: TEST_KUBO_API. The garbage-collection test runs `repo/gc` on it, which
     #    deletes every unpinned block of the node, so it must stay a node that exists
     #    only for this job (the test also refuses a node with more than 1000 objects).
-    #    The Kubo version is the one the IPFS server runs; bump them together.
+    #    The version is pinned, not `latest`, so a new Kubo cannot break the job unseen:
+    #    bump it on purpose, and run the suite before the IPFS server moves to it.
     #    IPFS_PROFILE=test keeps it off the public network.
     services:
       postgres:
@@ -33,7 +34,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       kubo:
-        image: ipfs/kubo:v0.42.0
+        image: ipfs/kubo:v0.43.2
         env:
           IPFS_PROFILE: test
         ports:
