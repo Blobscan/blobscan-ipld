@@ -3,6 +3,7 @@ package ipfs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -105,4 +106,77 @@ feed:
 		return nil, err
 	}
 	return pinned, nil
+}
+
+// IncompleteDAGs checks, with a bounded pool of VerifyLocal calls, which of ids do not
+// have their whole DAG in the local repo, and returns them in the order given. It is
+// read-only: `refs -r --offline` never fetches anything. A root that is absent counts as
+// incomplete. Any other failure (a timeout, a refused connection, a cut stream) stops
+// the whole check and is returned with no partial answer, for the same reason as
+// PinnedRecursively: a failed scan must not read as "everything is complete".
+func (c *Client) IncompleteDAGs(ctx context.Context, ids []cid.Cid, workers int, progress func(done, total int)) ([]cid.Cid, error) {
+	if workers < 1 {
+		workers = 1
+	}
+	parent := ctx
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+
+	jobs := make(chan cid.Cid)
+	var (
+		mu         sync.Mutex
+		wg         sync.WaitGroup
+		incomplete = make(map[string]struct{})
+		done       int
+		firstErr   error
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for id := range jobs {
+				err := c.VerifyLocal(ctx, id)
+				mu.Lock()
+				switch {
+				case err == nil:
+				case errors.Is(err, ErrBlockMissing):
+					incomplete[id.String()] = struct{}{}
+				default:
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+				}
+				done++
+				if progress != nil && firstErr == nil {
+					progress(done, len(ids))
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+feed:
+	for _, id := range ids {
+		select {
+		case jobs <- id:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	var out []cid.Cid
+	for _, id := range ids {
+		if _, bad := incomplete[id.String()]; bad {
+			out = append(out, id)
+		}
+	}
+	return out, nil
 }

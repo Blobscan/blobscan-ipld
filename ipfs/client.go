@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -320,6 +321,11 @@ func (c *Client) Pin(ctx context.Context, c2 cid.Cid) error {
 	return nil
 }
 
+// ErrBlockMissing is what VerifyLocal returns when the DAG is not fully in the local
+// repo: the root or a child is absent. Any other error (a refused connection, a timeout, a
+// cut stream) is not this, so a caller can tell "incomplete" from "could not ask".
+var ErrBlockMissing = errors.New("block missing locally")
+
 // VerifyLocal walks the DAG rooted at root using refs -r with offline=true and
 // confirms every reachable block is present in the local datastore. It never
 // touches the network: a missing child surfaces as an error naming the CID
@@ -355,8 +361,13 @@ func (c *Client) VerifyLocal(ctx context.Context, root cid.Cid) error {
 			return fmt.Errorf("ipfs: refs decode: %w", err)
 		}
 		if ref.Err != "" {
-			return fmt.Errorf("ipfs: block missing locally under %s: %s", root, ref.Err)
+			return fmt.Errorf("ipfs: %w under %s: %s", ErrBlockMissing, root, ref.Err)
 		}
+	}
+	// A stream that dies half way reports it in a trailer after a 200; without this a cut
+	// answer would read as a complete DAG.
+	if msg := resp.Trailer.Get("X-Stream-Error"); msg != "" {
+		return fmt.Errorf("ipfs: refs stream under %s ended with an error: %s", root, msg)
 	}
 	return nil
 }
