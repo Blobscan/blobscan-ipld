@@ -1111,6 +1111,12 @@ func cmdSummary(ctx context.Context, cfg *config.Config, args []string) {
 		cursorLine += fmt.Sprintf("  backfill=%d", stats.BackfillCursor)
 	}
 	printRow("Cursors", cursorLine)
+	if nr := stats.NetworkRoot; nr != nil {
+		printRow("NetworkRoot", fmt.Sprintf("%s  (through epoch %d, %d epochs without root, built %s)",
+			nr.CID, nr.LatestEpoch, nr.EpochsWithoutRoot, nr.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z")))
+	} else {
+		printRow("NetworkRoot", "⚠ none recorded (never rebuilt since this was stored)")
+	}
 
 	// ── IPFS node info + optional epoch check ────────────────────────────────
 	if cfg.IPFS.SkipUpload || cfg.IPFS.APIAddr == "" {

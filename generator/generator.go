@@ -1274,8 +1274,20 @@ func (g *Generator) rebuildNetworkRoot(ctx context.Context) error {
 	}
 
 	g.metrics.ObserveNetworkRootRebuild(time.Since(rebuildStart))
-	g.log.Debug("network root rebuilt", "cid", rootResult.CID, "epochs", len(epochResults),
-		"pages", rootResult.PageCount)
+	var latest uint64
+	for _, e := range epochResults {
+		if e.Epoch > latest {
+			latest = e.Epoch
+		}
+	}
+	// The CID is stored because nothing else records it: without it the only
+	// trace of a rebuild is this log line. A failure here must not fail the
+	// rebuild, the root is already in IPFS.
+	if err := g.db.SaveNetworkRoot(ctx, g.cfg.Network.Name, rootResult.CID.String(), latest, skipped); err != nil {
+		g.log.Warn("network root built but its CID was not saved", "cid", rootResult.CID, "err", err)
+	}
+	g.log.Info("network root rebuilt", "cid", rootResult.CID, "epochs", len(epochResults),
+		"epochs_without_root", skipped, "pages", rootResult.PageCount)
 	return nil
 }
 

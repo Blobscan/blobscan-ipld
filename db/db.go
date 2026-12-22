@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -121,6 +122,8 @@ CREATE TABLE IF NOT EXISTS ipld_state (
 const migrations = `
 ALTER TABLE ipld_epochs ADD COLUMN IF NOT EXISTS epoch_time TIMESTAMPTZ;
 ALTER TABLE ipld_blobs  ADD COLUMN IF NOT EXISTS slot_time  TIMESTAMPTZ;
+ALTER TABLE ipld_state  ADD COLUMN IF NOT EXISTS text_value TEXT;
+ALTER TABLE ipld_state  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 `
 
 func (c *Client) migrate(ctx context.Context) error {
@@ -416,6 +419,69 @@ func (c *Client) GetAllEpochs(ctx context.Context, network string) ([]EpochRecor
 	return out, rows.Err()
 }
 
+// ─── NetworkRoot pointer ──────────────────────────────────────────────────────
+
+// NetworkRootState is the last NetworkRoot that was built and uploaded.
+type NetworkRootState struct {
+	CID               string
+	LatestEpoch       uint64 // highest epoch included in the root
+	EpochsWithoutRoot int64  // epochs left out because they have no EpochNode yet
+	UpdatedAt         time.Time
+}
+
+func networkRootKey(network string) string        { return "network_root_" + network }
+func networkRootSkippedKey(network string) string { return "network_root_skipped_" + network }
+
+// SaveNetworkRoot records the CID of the NetworkRoot just built. The CID is the
+// only way to find the root afterwards: it is not published under IPNS and is
+// not derivable from the database without rebuilding it. Both keys are written
+// in one transaction so a reader never sees a CID with a stale count.
+func (c *Client) SaveNetworkRoot(ctx context.Context, network, rootCID string, latestEpoch uint64, epochsWithoutRoot int) error {
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("db: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO ipld_state (key, value, text_value, updated_at) VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (key) DO UPDATE SET
+			value = EXCLUDED.value, text_value = EXCLUDED.text_value, updated_at = NOW()`,
+		networkRootKey(network), int64(latestEpoch), rootCID,
+	); err != nil {
+		return fmt.Errorf("db: save network root: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO ipld_state (key, value, updated_at) VALUES ($1, $2, NOW())
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+		networkRootSkippedKey(network), int64(epochsWithoutRoot),
+	); err != nil {
+		return fmt.Errorf("db: save network root skipped count: %w", err)
+	}
+	return tx.Commit(ctx)
+}
+
+// GetNetworkRoot returns the last recorded NetworkRoot, or (nil, nil) when none
+// has been recorded yet (never built, or built before this was stored).
+func (c *Client) GetNetworkRoot(ctx context.Context, network string) (*NetworkRootState, error) {
+	var st NetworkRootState
+	var cidText *string
+	err := c.pool.QueryRow(ctx, `
+		SELECT r.text_value, r.value, r.updated_at,
+		       COALESCE((SELECT value FROM ipld_state WHERE key = $2), 0)
+		FROM ipld_state r WHERE r.key = $1`,
+		networkRootKey(network), networkRootSkippedKey(network),
+	).Scan(&cidText, &st.LatestEpoch, &st.UpdatedAt, &st.EpochsWithoutRoot)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (cidText == nil || *cidText == "")) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: get network root: %w", err)
+	}
+	st.CID = *cidText
+	return &st, nil
+}
+
 // ─── Summary / analytics queries ─────────────────────────────────────────────
 
 // SummaryStats holds aggregate statistics for a network.
@@ -435,6 +501,7 @@ type SummaryStats struct {
 	LastEpochTime      *time.Time
 	LiveCursor         uint64
 	BackfillCursor     uint64
+	NetworkRoot        *NetworkRootState // nil when none has been recorded
 }
 
 // GetSummaryStats returns aggregate statistics for the given network.
@@ -500,7 +567,14 @@ func (c *Client) GetSummaryStats(ctx context.Context, network string) (SummarySt
 			s.BackfillCursor = val
 		}
 	}
-	return s, rows.Err()
+	if err := rows.Err(); err != nil {
+		return s, err
+	}
+	rows.Close()
+	if s.NetworkRoot, err = c.GetNetworkRoot(ctx, network); err != nil {
+		return s, err
+	}
+	return s, nil
 }
 
 // GapRange is a contiguous range of missing epochs [Start, End].
