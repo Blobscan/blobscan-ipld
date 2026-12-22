@@ -804,23 +804,10 @@ func cmdPinExisting(ctx context.Context, cfg *config.Config, log *slog.Logger, a
 	// is the work that has taken Kubo to the OOM killer). If the node cannot be asked,
 	// stop: carrying on with "nothing is pinned" would print already_pinned=0 whatever
 	// the truth, and without -dry-run would try a recursive pin/add on every epoch.
-	type pinJob struct {
-		epoch uint64
-		cid   cid.Cid
-	}
-	var (
-		candidates []pinJob
-		ids        []cid.Cid
-		badCIDs    int
-	)
-	for _, rec := range records {
-		c, err := cid.Decode(rec.CID)
-		if err != nil {
-			badCIDs++
-			continue
-		}
-		candidates = append(candidates, pinJob{epoch: rec.Epoch, cid: c})
-		ids = append(ids, c)
+	candidates, withoutRoot, badCIDs := splitEpochRoots(records)
+	ids := make([]cid.Cid, len(candidates))
+	for i, pj := range candidates {
+		ids[i] = pj.cid
 	}
 	log.Info("checking which epoch roots are pinned", "epochs", len(ids), "method", "pin/ls?arg=<cid>&type=recursive, one per root", "workers", *checkWorkersFlag)
 	pins, err := ipfsClient.PinnedRecursively(ctx, ids, *checkWorkersFlag, func(done, total int) {
@@ -847,6 +834,7 @@ func cmdPinExisting(ctx context.Context, cfg *config.Config, log *slog.Logger, a
 		"epochs", len(records),
 		"already_pinned", alreadyPinned,
 		"to_pin", len(todo),
+		"without_root", withoutRoot,
 		"unparseable_cids", badCIDs)
 
 	if *limitFlag > 0 && *limitFlag < len(todo) {
@@ -2320,4 +2308,31 @@ func newLogger(level string) *slog.Logger {
 		},
 	})
 	return slog.New(handler)
+}
+
+// pinJob is an epoch root that pin-existing has to look at.
+type pinJob struct {
+	epoch uint64
+	cid   cid.Cid
+}
+
+// splitEpochRoots sorts epoch records into the roots to check, the epochs that have no
+// root yet (an empty cid: a placeholder row, finalize-epoch never ran for it) and the
+// records whose non-empty CID does not parse. Only the last group is a data problem; the
+// first is a backlog, and lumping them together made 38,834 epochs without a root read as
+// 38,834 corrupt CIDs.
+func splitEpochRoots(records []db.EpochRecord) (roots []pinJob, withoutRoot, unparseable int) {
+	for _, rec := range records {
+		if rec.CID == "" {
+			withoutRoot++
+			continue
+		}
+		c, err := cid.Decode(rec.CID)
+		if err != nil {
+			unparseable++
+			continue
+		}
+		roots = append(roots, pinJob{epoch: rec.Epoch, cid: c})
+	}
+	return roots, withoutRoot, unparseable
 }
