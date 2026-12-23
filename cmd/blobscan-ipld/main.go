@@ -759,6 +759,8 @@ func cmdPinExisting(ctx context.Context, cfg *config.Config, log *slog.Logger, a
 	checkWorkersFlag := fs.Int("check-workers", 8, "parallel pin/ls lookups that tell which epochs are pinned (cheap, keyed by CID)")
 	verifyDAG := fs.Bool("verify-dag", false, "read-only: check that every epoch root has its WHOLE DAG in the local repo (refs -r --offline), report the incomplete ones and exit; pins nothing and skips the pin scan")
 	verifyWorkers := fs.Int("verify-workers", 4, "with -verify-dag: parallel refs -r walks (each reads ~2 blocks per blob of the epoch; keep low on a busy node)")
+	verifyFrom := fs.Uint64("verify-from", 0, "with -verify-dag: only roots of epochs >= this one (0 = no lower bound); with -verify-to it splits a full check into chunks that can be resumed")
+	verifyTo := fs.Uint64("verify-to", 0, "with -verify-dag: only roots of epochs <= this one (0 = no upper bound)")
 	verifySample := fs.Int("verify-sample", 0, "with -verify-dag: only check a random sample of N roots (0 = all)")
 	_ = fs.Parse(args)
 
@@ -818,7 +820,7 @@ func cmdPinExisting(ctx context.Context, cfg *config.Config, log *slog.Logger, a
 		// Whether a DAG is complete does not depend on whether its root is pinned, so skip
 		// the pin scan (189k lookups on mainnet) and sample the roots directly.
 		log.Info("verify-dag: roots to consider", "roots", len(candidates), "without_root", withoutRoot, "unparseable_cids", badCIDs)
-		verifyEpochDAGs(ctx, log, ipfsClient, candidates, *verifyWorkers, *verifySample)
+		verifyEpochDAGs(ctx, log, ipfsClient, epochRange(candidates, *verifyFrom, *verifyTo), *verifyWorkers, *verifySample)
 		return
 	}
 	log.Info("checking which epoch roots are pinned", "epochs", len(ids), "method", "pin/ls?arg=<cid>&type=recursive, one per root", "workers", *checkWorkersFlag)
@@ -2395,4 +2397,20 @@ func verifyEpochDAGs(ctx context.Context, log *slog.Logger, c *ipfs.Client, cand
 			"incomplete", len(bad), "epochs_first_50", shown)
 		os.Exit(2)
 	}
+}
+
+// epochRange keeps the roots whose epoch is within [from, to]; 0 leaves that end open. The
+// order is kept, so the same range always gives the same chunk.
+func epochRange(in []pinJob, from, to uint64) []pinJob {
+	out := make([]pinJob, 0, len(in))
+	for _, pj := range in {
+		if from != 0 && pj.epoch < from {
+			continue
+		}
+		if to != 0 && pj.epoch > to {
+			continue
+		}
+		out = append(out, pj)
+	}
+	return out
 }

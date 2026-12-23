@@ -1336,6 +1336,7 @@ Progress (`pinning: N/M (P%, F failed, I incomplete)`) prints to stderr. Flags:
 | `-verify-dag` | off | **Read-only.** For every epoch root (pinned or not: completeness does not depend on it, so the pin scan is skipped), walk its DAG with `refs -r --unique --offline` and list the epochs with a block missing from the local repo; pins nothing and exits (0 all complete, **2** some incomplete, 1 the node could not be asked, with no count). A root stored with `block/put?pin=true` is pinned recursively **without Kubo walking its DAG**, so `already_pinned` does not prove the blobs under it are in the repo; this does. Fix an incomplete epoch with `backfill-ipfs`. |
 | `-verify-workers N` | `4` | With `-verify-dag`: parallel DAG walks. Each reads ~2 blocks per blob of the epoch (~300 for a normal epoch); keep it low on a busy node. |
 | `-verify-sample N` | `0` | With `-verify-dag`: check only N random roots (0 = all). Use it first to measure the rate. |
+| `-verify-from E`, `-verify-to E` | `0` (open) | With `-verify-dag`: only roots of epochs in `[E, E]` (inclusive). Splits a full check into chunks so a pod restart loses one chunk, not hours; the same range always gives the same roots. |
 | `-pin-timeout D` | `2m` | Per-pin timeout; a pin exceeding it is retried. |
 | `-retries N` | `2` | Retry attempts per epoch on transient failure. |
 | `-limit N` | `0` | Attempt only the first N not-yet-pinned epochs (0 = all). Useful for reproducing a failure quickly. |
