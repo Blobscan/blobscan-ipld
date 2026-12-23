@@ -757,9 +757,9 @@ func cmdPinExisting(ctx context.Context, cfg *config.Config, log *slog.Logger, a
 	retriesFlag := fs.Int("retries", 2, "retry attempts per epoch on transient pin failure")
 	limitFlag := fs.Int("limit", 0, "only attempt the first N not-yet-pinned epochs (0 = all); useful for testing")
 	checkWorkersFlag := fs.Int("check-workers", 8, "parallel pin/ls lookups that tell which epochs are pinned (cheap, keyed by CID)")
-	verifyDAG := fs.Bool("verify-dag", false, "read-only: check that every pinned epoch root has its WHOLE DAG in the local repo (refs -r --offline), report the incomplete ones and exit; pins nothing")
+	verifyDAG := fs.Bool("verify-dag", false, "read-only: check that every epoch root has its WHOLE DAG in the local repo (refs -r --offline), report the incomplete ones and exit; pins nothing and skips the pin scan")
 	verifyWorkers := fs.Int("verify-workers", 4, "with -verify-dag: parallel refs -r walks (each reads ~2 blocks per blob of the epoch; keep low on a busy node)")
-	verifySample := fs.Int("verify-sample", 0, "with -verify-dag: only check a random sample of N pinned roots (0 = all)")
+	verifySample := fs.Int("verify-sample", 0, "with -verify-dag: only check a random sample of N roots (0 = all)")
 	_ = fs.Parse(args)
 
 	workers := *workersFlag
@@ -814,6 +814,13 @@ func cmdPinExisting(ctx context.Context, cfg *config.Config, log *slog.Logger, a
 	for i, pj := range candidates {
 		ids[i] = pj.cid
 	}
+	if *verifyDAG {
+		// Whether a DAG is complete does not depend on whether its root is pinned, so skip
+		// the pin scan (189k lookups on mainnet) and sample the roots directly.
+		log.Info("verify-dag: roots to consider", "roots", len(candidates), "without_root", withoutRoot, "unparseable_cids", badCIDs)
+		verifyEpochDAGs(ctx, log, ipfsClient, candidates, *verifyWorkers, *verifySample)
+		return
+	}
 	log.Info("checking which epoch roots are pinned", "epochs", len(ids), "method", "pin/ls?arg=<cid>&type=recursive, one per root", "workers", *checkWorkersFlag)
 	pins, err := ipfsClient.PinnedRecursively(ctx, ids, *checkWorkersFlag, func(done, total int) {
 		if done%5000 == 0 || done == total {
@@ -841,11 +848,6 @@ func cmdPinExisting(ctx context.Context, cfg *config.Config, log *slog.Logger, a
 		"to_pin", len(todo),
 		"without_root", withoutRoot,
 		"unparseable_cids", badCIDs)
-
-	if *verifyDAG {
-		verifyPinnedDAGs(ctx, log, ipfsClient, candidates, pins, *verifyWorkers, *verifySample)
-		return
-	}
 
 	if *limitFlag > 0 && *limitFlag < len(todo) {
 		todo = todo[:*limitFlag]
@@ -2347,19 +2349,15 @@ func splitEpochRoots(records []db.EpochRecord) (roots []pinJob, withoutRoot, unp
 	return roots, withoutRoot, unparseable
 }
 
-// verifyPinnedDAGs is pin-existing -verify-dag. A root stored with block/put?pin=true is
+// verifyEpochDAGs is pin-existing -verify-dag. A root stored with block/put?pin=true is
 // pinned recursively WITHOUT Kubo walking its DAG, so "pinned" says the root is protected
-// from the GC, not that every blob under it is in the repo. This walks each pinned root with
+// from the GC, not that every blob under it is in the repo. This walks each root with
 // refs -r --offline (it never fetches; it errors on a missing block) and lists the epochs
-// whose DAG is incomplete. Read-only. Exit 2 when any is incomplete, 1 when the node could
-// not be asked (no count is printed then), 0 when all are complete.
-func verifyPinnedDAGs(ctx context.Context, log *slog.Logger, c *ipfs.Client, candidates []pinJob, pinned map[string]struct{}, workers, sample int) {
-	var jobs []pinJob
-	for _, pj := range candidates {
-		if _, ok := pinned[pj.cid.String()]; ok {
-			jobs = append(jobs, pj)
-		}
-	}
+// whose DAG is incomplete. Read-only, and independent of the pin state. Exit 2 when any is
+// incomplete, 1 when the node could not be asked (no count is printed then), 0 when all
+// are complete.
+func verifyEpochDAGs(ctx context.Context, log *slog.Logger, c *ipfs.Client, candidates []pinJob, workers, sample int) {
+	jobs := append([]pinJob(nil), candidates...)
 	if sample > 0 && sample < len(jobs) {
 		rand.Shuffle(len(jobs), func(i, j int) { jobs[i], jobs[j] = jobs[j], jobs[i] })
 		jobs = jobs[:sample]
@@ -2370,7 +2368,7 @@ func verifyPinnedDAGs(ctx context.Context, log *slog.Logger, c *ipfs.Client, can
 		ids[i] = pj.cid
 		epochOf[pj.cid.String()] = pj.epoch
 	}
-	log.Info("verifying that pinned epoch roots have their whole DAG locally",
+	log.Info("verifying that epoch roots have their whole DAG locally",
 		"roots", len(ids), "sample", sample, "method", "refs -r --unique --offline, one per root", "workers", workers)
 	bad, err := c.IncompleteDAGs(ctx, ids, workers, func(done, total int) {
 		if done%500 == 0 || done == total {
@@ -2393,7 +2391,7 @@ func verifyPinnedDAGs(ctx context.Context, log *slog.Logger, c *ipfs.Client, can
 		if len(shown) > 50 {
 			shown = shown[:50]
 		}
-		log.Error("pinned epoch roots with blocks missing from the local repo; re-upload them with backfill-ipfs",
+		log.Error("epoch roots with blocks missing from the local repo; re-upload them with backfill-ipfs",
 			"incomplete", len(bad), "epochs_first_50", shown)
 		os.Exit(2)
 	}
