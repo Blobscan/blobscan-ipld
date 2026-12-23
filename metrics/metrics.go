@@ -206,16 +206,20 @@ func (m *Metrics) ObserveHTTPRequest(method, path, status string, d time.Duratio
 // DBSnapshot carries the durable epoch/blob state read from Postgres at scrape
 // time. It mirrors the fields of db.SummaryStats without importing db.
 type DBSnapshot struct {
-	Network        string
-	EpochsIndexed  int64
-	EmptyEpochs    int64
-	BlobsIndexed   int64
-	SizeBytes      int64
-	FirstEpoch     uint64
-	LastEpoch      uint64
-	GapCount       int64
-	LiveCursor     uint64
-	BackfillCursor uint64
+	Network       string
+	EpochsIndexed int64
+	EmptyEpochs   int64
+	// EpochsWithoutRoot is the number of epochs that have blobs but no EpochNode root yet
+	// (cid = ''); OldestEpochWithoutRoot is the lowest such epoch, 0 when there is none.
+	EpochsWithoutRoot      int64
+	OldestEpochWithoutRoot uint64
+	BlobsIndexed           int64
+	SizeBytes              int64
+	FirstEpoch             uint64
+	LastEpoch              uint64
+	GapCount               int64
+	LiveCursor             uint64
+	BackfillCursor         uint64
 }
 
 // IPFSSnapshot carries the IPFS repo storage numbers read at scrape time.
@@ -251,6 +255,8 @@ type snapshotCollector struct {
 
 	epochsIndexed  *prometheus.Desc
 	emptyEpochs    *prometheus.Desc
+	withoutRoot    *prometheus.Desc
+	oldestNoRoot   *prometheus.Desc
 	blobsIndexed   *prometheus.Desc
 	sizeBytes      *prometheus.Desc
 	firstEpoch     *prometheus.Desc
@@ -278,7 +284,9 @@ func (m *Metrics) RegisterSnapshot(snap SnapshotFunc) {
 	c := &snapshotCollector{
 		snap:           snap,
 		epochsIndexed:  prometheus.NewDesc(fqName("epochs_indexed"), "Epochs indexed in the database.", networkLabel, nil),
-		emptyEpochs:    prometheus.NewDesc(fqName("empty_epochs"), "Indexed epochs with zero blobs.", networkLabel, nil),
+		emptyEpochs:    prometheus.NewDesc(fqName("empty_epochs"), "Indexed epochs whose stored blob_count is zero. Includes epochs not finalized yet (their count stays 0 until finalize): see epochs_without_root.", networkLabel, nil),
+		withoutRoot:    prometheus.NewDesc(fqName("epochs_without_root"), "Epochs that have blobs but no EpochNode root yet (finalize-epoch has not run for them). They are protected only by the pin of each blob.", networkLabel, nil),
+		oldestNoRoot:   prometheus.NewDesc(fqName("oldest_epoch_without_root"), "Lowest epoch number without an EpochNode root; 0 when there is none.", networkLabel, nil),
 		blobsIndexed:   prometheus.NewDesc(fqName("blobs_indexed_total"), "Total blobs indexed in the database.", networkLabel, nil),
 		sizeBytes:      prometheus.NewDesc(fqName("indexed_size_bytes"), "Approximate total size of indexed blob data in bytes.", networkLabel, nil),
 		firstEpoch:     prometheus.NewDesc(fqName("first_epoch"), "Lowest indexed epoch number.", networkLabel, nil),
@@ -299,6 +307,8 @@ func (m *Metrics) RegisterSnapshot(snap SnapshotFunc) {
 func (c *snapshotCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.epochsIndexed
 	ch <- c.emptyEpochs
+	ch <- c.withoutRoot
+	ch <- c.oldestNoRoot
 	ch <- c.blobsIndexed
 	ch <- c.sizeBytes
 	ch <- c.firstEpoch
@@ -326,6 +336,8 @@ func (c *snapshotCollector) Collect(ch chan<- prometheus.Metric) {
 		}
 		g(c.epochsIndexed, float64(s.DB.EpochsIndexed))
 		g(c.emptyEpochs, float64(s.DB.EmptyEpochs))
+		g(c.withoutRoot, float64(s.DB.EpochsWithoutRoot))
+		g(c.oldestNoRoot, float64(s.DB.OldestEpochWithoutRoot))
 		g(c.blobsIndexed, float64(s.DB.BlobsIndexed))
 		g(c.sizeBytes, float64(s.DB.SizeBytes))
 		g(c.firstEpoch, float64(s.DB.FirstEpoch))

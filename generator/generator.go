@@ -194,16 +194,18 @@ func (g *Generator) MetricsSnapshot(ctx context.Context) metrics.Snapshot {
 		} else {
 			s.HasDB = true
 			s.DB = metrics.DBSnapshot{
-				Network:        g.cfg.Network.Name,
-				EpochsIndexed:  stats.EpochCount,
-				EmptyEpochs:    stats.EmptyEpochCount,
-				BlobsIndexed:   stats.TotalBlobs,
-				SizeBytes:      stats.TotalSizeBytes,
-				FirstEpoch:     stats.FirstEpoch,
-				LastEpoch:      stats.LastEpoch,
-				GapCount:       stats.GapCount,
-				LiveCursor:     stats.LiveCursor,
-				BackfillCursor: stats.BackfillCursor,
+				Network:                g.cfg.Network.Name,
+				EpochsIndexed:          stats.EpochCount,
+				EmptyEpochs:            stats.EmptyEpochCount,
+				EpochsWithoutRoot:      stats.EpochsWithoutRoot,
+				OldestEpochWithoutRoot: stats.OldestEpochWithoutRoot,
+				BlobsIndexed:           stats.TotalBlobs,
+				SizeBytes:              stats.TotalSizeBytes,
+				FirstEpoch:             stats.FirstEpoch,
+				LastEpoch:              stats.LastEpoch,
+				GapCount:               stats.GapCount,
+				LiveCursor:             stats.LiveCursor,
+				BackfillCursor:         stats.BackfillCursor,
 			}
 		}
 	}

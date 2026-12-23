@@ -549,22 +549,28 @@ func (c *Client) GetNetworkRoot(ctx context.Context, network string) (*NetworkRo
 
 // SummaryStats holds aggregate statistics for a network.
 type SummaryStats struct {
-	EpochCount         int64
-	EmptyEpochCount    int64 // epochs with blob_count = 0
-	FirstEpoch         uint64
-	LastEpoch          uint64
-	ExpectedEpochCount int64 // LastEpoch - FirstEpoch + 1; 0 when no epochs
-	GapCount           int64 // ExpectedEpochCount - EpochCount
-	TotalBlobs         int64
-	TotalSizeBytes     int64
-	AvgBlobsPerEpoch   float64
-	MaxBlobsPerEpoch   int64
-	MaxBlobsEpoch      uint64 // epoch with the most blobs
-	FirstEpochTime     *time.Time
-	LastEpochTime      *time.Time
-	LiveCursor         uint64
-	BackfillCursor     uint64
-	NetworkRoot        *NetworkRootState // nil when none has been recorded
+	EpochCount      int64
+	EmptyEpochCount int64 // epochs with blob_count = 0 (includes epochs not finalized yet: their count stays 0 until finalize)
+	// EpochsWithoutRoot counts the rows with cid = '': an epoch that has received blobs but
+	// whose EpochNode was never built (finalize-epoch has not run for it). Every such row has
+	// blobs, since the row is created by the first blob inserted. OldestEpochWithoutRoot is the
+	// lowest of them, 0 when there is none.
+	EpochsWithoutRoot      int64
+	OldestEpochWithoutRoot uint64
+	FirstEpoch             uint64
+	LastEpoch              uint64
+	ExpectedEpochCount     int64 // LastEpoch - FirstEpoch + 1; 0 when no epochs
+	GapCount               int64 // ExpectedEpochCount - EpochCount
+	TotalBlobs             int64
+	TotalSizeBytes         int64
+	AvgBlobsPerEpoch       float64
+	MaxBlobsPerEpoch       int64
+	MaxBlobsEpoch          uint64 // epoch with the most blobs
+	FirstEpochTime         *time.Time
+	LastEpochTime          *time.Time
+	LiveCursor             uint64
+	BackfillCursor         uint64
+	NetworkRoot            *NetworkRootState // nil when none has been recorded
 }
 
 // GetSummaryStats returns aggregate statistics for the given network.
@@ -576,6 +582,8 @@ func (c *Client) GetSummaryStats(ctx context.Context, network string) (SummarySt
 		SELECT
 			COUNT(*)                                             AS epoch_count,
 			COUNT(*) FILTER (WHERE blob_count = 0)              AS empty_epoch_count,
+			COUNT(*) FILTER (WHERE cid = '')                    AS epochs_without_root,
+			COALESCE(MIN(epoch) FILTER (WHERE cid = ''), 0)     AS oldest_without_root,
 			COALESCE(MIN(epoch), 0)                              AS first_epoch,
 			COALESCE(MAX(epoch), 0)                              AS last_epoch,
 			COALESCE(MAX(epoch) - MIN(epoch) + 1, 0)            AS expected_count,
@@ -592,6 +600,8 @@ func (c *Client) GetSummaryStats(ctx context.Context, network string) (SummarySt
 	`, network).Scan(
 		&s.EpochCount,
 		&s.EmptyEpochCount,
+		&s.EpochsWithoutRoot,
+		&s.OldestEpochWithoutRoot,
 		&s.FirstEpoch,
 		&s.LastEpoch,
 		&s.ExpectedEpochCount,

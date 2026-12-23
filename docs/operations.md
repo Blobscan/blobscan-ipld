@@ -1333,9 +1333,9 @@ Progress (`pinning: N/M (P%, F failed, I incomplete)`) prints to stderr. Flags:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-workers N` | `4` | Parallel `pin/add` requests. Raise cautiously; too many recursive pins saturate the node. |
-| `-verify-dag` | off | **Read-only.** For every epoch root that is already pinned, walk its DAG with `refs -r --unique --offline` and list the epochs with a block missing from the local repo; pins nothing and exits (0 all complete, **2** some incomplete, 1 the node could not be asked, with no count). A root stored with `block/put?pin=true` is pinned recursively **without Kubo walking its DAG**, so `already_pinned` does not prove the blobs under it are in the repo; this does. Fix an incomplete epoch with `backfill-ipfs`. |
+| `-verify-dag` | off | **Read-only.** For every epoch root (pinned or not: completeness does not depend on it, so the pin scan is skipped), walk its DAG with `refs -r --unique --offline` and list the epochs with a block missing from the local repo; pins nothing and exits (0 all complete, **2** some incomplete, 1 the node could not be asked, with no count). A root stored with `block/put?pin=true` is pinned recursively **without Kubo walking its DAG**, so `already_pinned` does not prove the blobs under it are in the repo; this does. Fix an incomplete epoch with `backfill-ipfs`. |
 | `-verify-workers N` | `4` | With `-verify-dag`: parallel DAG walks. Each reads ~2 blocks per blob of the epoch (~300 for a normal epoch); keep it low on a busy node. |
-| `-verify-sample N` | `0` | With `-verify-dag`: check only N random pinned roots (0 = all). Use it first to measure the rate. |
+| `-verify-sample N` | `0` | With `-verify-dag`: check only N random roots (0 = all). Use it first to measure the rate. |
 | `-pin-timeout D` | `2m` | Per-pin timeout; a pin exceeding it is retried. |
 | `-retries N` | `2` | Retry attempts per epoch on transient failure. |
 | `-limit N` | `0` | Attempt only the first N not-yet-pinned epochs (0 = all). Useful for reproducing a failure quickly. |
@@ -1485,7 +1485,9 @@ Two kinds of series are exported:
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
 | `blobscanipld_epochs_indexed` | gauge | `network` | Epochs stored in the database. |
-| `blobscanipld_empty_epochs` | gauge | `network` | Indexed epochs with zero blobs. |
+| `blobscanipld_empty_epochs` | gauge | `network` | Indexed epochs whose stored `blob_count` is zero. **Includes epochs not finalized yet** (their count stays 0 until `finalize-epoch`), so it overstates truly empty epochs: use `epochs_without_root` for the backlog. |
+| `blobscanipld_epochs_without_root` | gauge | `network` | Epochs that have blobs but no EpochNode root yet (`cid = ''`; `finalize-epoch` has not run for them). Every such row has blobs, since the first blob inserted creates it (300 of 300 sampled on mainnet, 2026-12-23). Steady state is 1 to 3, the epochs still receiving blobs; mainnet had 38,824 in the push mode, which nothing finalizes. They are protected only by the pin of each blob, not by a root. |
+| `blobscanipld_oldest_epoch_without_root` | gauge | `network` | Lowest such epoch; 0 when there is none. |
 | `blobscanipld_blobs_indexed_total` | gauge | `network` | Total blobs indexed. |
 | `blobscanipld_indexed_size_bytes` | gauge | `network` | Approximate total indexed blob-data size. |
 | `blobscanipld_first_epoch` / `blobscanipld_last_epoch` | gauge | `network` | Lowest / highest indexed epoch. |
